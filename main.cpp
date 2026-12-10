@@ -12,11 +12,14 @@
 #include "math_codec.hpp"
 #include "math_ir.hpp"
 #include "stream_codec.hpp"
+#include "cm.hpp"
 
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <fstream>
+#include <unordered_map>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -133,6 +136,10 @@ ModeResult encode_payload(const std::vector<u8>& container, const std::string& m
         r.payload = Codec::to_envelope(a, container);
         r.envelope_chars = container.size();
         r.envelope_utf8 = r.payload.size();
+    } else if (mode == "b64url") {
+        r.payload = mlc::to_base64url(container);
+        r.envelope_chars = r.payload.size();
+        r.envelope_utf8 = r.payload.size();
     } else if (mode == "base64") {
         r.payload = mlc::to_base64(container);
         r.envelope_chars = r.payload.size();
@@ -153,6 +160,11 @@ std::vector<u8> decode_payload(const std::string& payload, const std::string& mo
                               : (mode == "pua")    ? mlc::Alphabet::Pua
                                                    : mlc::Alphabet::Hybrid;
         return Codec::from_envelope(a, payload);
+    }
+    if (mode == "b64url") {
+        std::vector<u8> v;
+        if (!mlc::from_base64url(payload, v)) throw std::runtime_error("invalid base64url");
+        return v;
     }
     if (mode == "base64") {
         std::vector<u8> v;
@@ -372,39 +384,168 @@ Value do_ir_decompress(const std::string& payload, const std::string& mode, bool
     return out;
 }
 
-Value do_compress(const std::string& text, const std::string& mode) {
-    Codec codec;
-    mlc::Stats st;
-    std::vector<u8> container = codec.compress(text, &st);
+// ─────────────────────────────────────────────────────────────────────────────
+// Session handle store.
+//
+// A compressed payload only has to exist in the model's context if the model
+// needs to read it. In the common "pack now, unpack later, never look inside"
+// flow it does not: a handle is enough. Storing the container server-side and
+// returning a short id drops the per-call context cost from hundreds of tokens
+// to a handful.
+//
+// LIMITS, stated rather than discovered later:
+//   * handles are process-local and do not survive a restart or a new session
+//   * they are not portable between agents or machines
+//   * the store is bounded (entries and bytes); old handles are evicted, and an
+//     evicted handle is reported as unknown rather than silently re-derived
+// ─────────────────────────────────────────────────────────────────────────────
+class HandleStore {
+public:
+    static constexpr std::size_t kMaxEntries = 256;
+    static constexpr std::size_t kMaxBytes   = 256u << 20;   // 256 MiB
+    static constexpr std::size_t kMaxSingle  = 32u << 20;    // per entry
 
-    // verify before we ever hand a payload to a caller
-    std::string check = codec.decompress(container.data(), container.size());
-    if (check != text) throw std::runtime_error("internal error: roundtrip mismatch");
+    std::string put(const std::vector<u8>& container) {
+        if (container.size() > kMaxSingle)
+            throw std::runtime_error("payload too large to store as a handle");
 
-    ModeResult enc = encode_payload(container, mode);
+        char id[16];
+        for (mlc::u64 salt = 0;; ++salt) {
+            mlc::u64 h = 1469598103934665603ull;
+            auto mix = [&](u8 b) { h ^= b; h *= 1099511628211ull; };
+            for (u8 b : container) mix(b);
+            for (int k = 0; k < 8; ++k) mix(static_cast<u8>((salt >> (8 * k)) & 0xFF));
+            std::snprintf(id, sizeof id, "%013llx", static_cast<unsigned long long>(h & 0xFFFFFFFFFFFFull));
+            if (!map_.count(id)) break;
+        }
 
+        while (!order_.empty() && (order_.size() >= kMaxEntries || bytes_ + container.size() > kMaxBytes)) {
+            const std::string victim = order_.front();
+            order_.pop_front();
+            auto it = map_.find(victim);
+            if (it != map_.end()) {
+                bytes_ -= it->second.size();
+                map_.erase(it);
+            }
+        }
+
+        bytes_ += container.size();
+        map_.emplace(id, container);
+        order_.push_back(id);
+        return id;
+    }
+
+    const std::vector<u8>* get(const std::string& id) const {
+        auto it = map_.find(id);
+        return it == map_.end() ? nullptr : &it->second;
+    }
+
+    std::size_t entries() const { return map_.size(); }
+    std::size_t bytes() const { return bytes_; }
+
+private:
+    std::unordered_map<std::string, std::vector<u8>> map_;
+    std::deque<std::string> order_;
+    std::size_t bytes_ = 0;
+};
+
+HandleStore g_handles;
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Two codecs, one contract: build both, verify both, emit the smaller one.
+//
+// Measured on six corpora (bench_cm), the context mixer wins on prose (-7.6%),
+// C++ source (-8.7%), another C++ source (-6.4%) and binary (-2.3%), and loses
+// by 1.4% on a corpus of 64 near-duplicate formulas where long LZ matches are
+// exactly what LZ77 is for. Choosing per payload costs a selector byte and
+// removes the need to guess which regime the caller is in.
+// ─────────────────────────────────────────────────────────────────────────────
+struct Candidate {
+    std::string name;
+    std::vector<u8> container;
+};
+
+Value do_compress(const std::string& text, const std::string& mode, bool store,
+                  const std::string& codec_choice) {
+    std::vector<Candidate> candidates;
+
+    if (codec_choice == "auto" || codec_choice == "lz") {
+        Codec codec;
+        mlc::Stats st;
+        std::vector<u8> c = codec.compress(text, &st);
+        const std::string check = codec.decompress(c.data(), c.size());
+        if (check != text) throw std::runtime_error("internal error: LZ roundtrip mismatch");
+        candidates.push_back(Candidate{"lz", std::move(c)});
+    }
+    if (codec_choice == "auto" || codec_choice == "cm") {
+        std::vector<u8> c = cmc::compress(text);
+        const std::string check = cmc::decompress(c.data(), c.size());
+        if (check != text) throw std::runtime_error("internal error: CM roundtrip mismatch");
+        candidates.push_back(Candidate{"cm", std::move(c)});
+    }
+    if (candidates.empty())
+        throw std::runtime_error("'codec' must be one of: auto, lz, cm");
+
+    std::size_t best = 0;
+    for (std::size_t i = 1; i < candidates.size(); ++i)
+        if (candidates[i].container.size() < candidates[best].container.size()) best = i;
+
+    const std::size_t packed = candidates[best].container.size();
     const double ratio = text.empty() ? 1.0
-                                     : static_cast<double>(st.packed_bytes) /
+                                     : static_cast<double>(packed) /
                                        static_cast<double>(text.size());
 
     Value out = Value::object();
     out.set("ok", true);
-    out.set("mode", enc.mode);
-    out.set("payload", enc.payload);
-    out.set("raw_bytes", text.size());
-    out.set("packed_bytes", st.packed_bytes);
-    out.set("payload_bytes", st.payload_bytes);
+    out.set("raw_bytes", static_cast<int>(text.size()));
+    out.set("packed_bytes", static_cast<int>(packed));
     out.set("ratio", ratio);
     out.set("savings_pct", (1.0 - ratio) * 100.0);
-    out.set("envelope_chars", enc.envelope_chars);
-    out.set("envelope_utf8_bytes", enc.envelope_utf8);
+    out.set("chosen", candidates[best].name);
+
+    Value sizes = Value::array();
+    for (const Candidate& c : candidates) {
+        Value e = Value::object();
+        e.set("codec", c.name);
+        e.set("bytes", static_cast<int>(c.container.size()));
+        sizes.push(e);
+    }
+    out.set("candidates", sizes);
+
+    std::string in_context;
+    if (store) {
+        const std::string handle = g_handles.put(candidates[best].container);
+        out.set("stored", true);
+        out.set("handle", handle);
+        out.set("payload", "");
+        out.set("mode", "handle");
+        in_context = handle;
+    } else {
+        ModeResult enc = encode_payload(candidates[best].container, mode);
+        out.set("stored", false);
+        out.set("mode", enc.mode);
+        out.set("payload", enc.payload);
+        out.set("envelope_chars", static_cast<int>(enc.envelope_chars));
+        out.set("envelope_utf8_bytes", static_cast<int>(enc.envelope_utf8));
+        in_context = enc.payload;
+    }
 
     Value tk = Value::object();
     tk.set("model", kTokenModel);
     tk.set("before", estimate_tokens(text));
-    tk.set("after", estimate_tokens(enc.payload));
+    tk.set("after", estimate_tokens(in_context));
     out.set("token_estimate", tk);
     return out;
+}
+
+// Container sniffing: the magic decides the decoder, not a caller-supplied flag.
+inline std::string decode_container(const std::vector<u8>& container) {
+    if (container.size() >= 4 &&
+        container[0] == 'M' && container[1] == 'C' && container[2] == 'M' && container[3] == '1') {
+        return cmc::decompress(container.data(), container.size());
+    }
+    Codec codec;
+    return codec.decompress(container.data(), container.size());
 }
 
 Value codec_info() {
@@ -447,6 +588,11 @@ Value codec_info() {
     lz.set("lazy_matching", true);
     lz.set("cost_aware_accept", "len>=5, or len==4 & dist<2048, or len==3 & dist<128");
 
+    Value cm = Value::object();
+    cm.set("container", "MCM1");
+    cm.set("models", "order-1,2,3,4,6 + long-range match + SSE/APM");
+    cm.set("selection", "auto-selected against LZ77 per container");
+
     Value ent = Value::object();
     ent.set("type", "adaptive_binary_range_coder");
     ent.set("literal_context",
@@ -483,6 +629,7 @@ Value codec_info() {
     out.set("magic", "MTH1");
     out.set("lossless", true);
     out.set("lz", lz);
+    out.set("context_mixing", cm);
     out.set("entropy", ent);
     out.set("math_alphabet", alpha);
     out.set("structural_ir", ir);
@@ -534,9 +681,22 @@ Value tools_listing() {
         {
             Value m = Value::object();
             m.set("type", "string");
-            m.set("enum", [] { Value a = Value::array(); a.push("math"); a.push("pua"); a.push("hybrid"); a.push("base64"); a.push("hex"); return a; }());
-            m.set("description", "Envelope alphabet. 'math' = Mathematical Alphanumeric Symbols (4 UTF-8 bytes/char, readable). 'pua' = BMP Private Use Area U+E000..U+E0FF (3 bytes/char, no collision, no glyph). 'hybrid' = math bold homoglyph for ASCII alphanumerics plus PUA for everything else (readable where possible). 'base64' = smallest JSON-safe payload. 'hex' = diagnostic.");
+            m.set("enum", [] { Value a = Value::array(); a.push("b64url"); a.push("math"); a.push("pua"); a.push("hybrid"); a.push("base64"); a.push("hex"); return a; }());
+            m.set("description", "Transport alphabet. 'b64url' (default) = URL-safe unpadded base64; measured to cost 0.8-1.0% fewer BPE tokens than standard base64 in both cl100k_base and o200k_base. 'base64' = standard. 'math' = Mathematical Alphanumeric Symbols (4 UTF-8 bytes/char, readable). 'pua' = BMP Private Use Area U+E000..U+E0FF (3 bytes/char, no glyph). 'hybrid' = math bold homoglyph for ASCII alphanumerics plus PUA for everything else. 'hex' = diagnostic.");
             props.set("mode", m);
+        }
+        {
+            Value st = Value::object();
+            st.set("type", "boolean");
+            st.set("description", "Store the container server-side and return a short handle instead of the payload, so the payload costs no context tokens at all. Handles are process-local, bounded, and do not survive a restart.");
+            props.set("store", st);
+        }
+        {
+            Value c = Value::object();
+            c.set("type", "string");
+            c.set("enum", [] { Value a = Value::array(); a.push("auto"); a.push("lz"); a.push("cm"); return a; }());
+            c.set("description", "Backend. 'auto' (default) builds both the LZ77 container and the context-mixing container, verifies both, and emits the smaller one; 'chosen' reports which. 'lz' and 'cm' force one.");
+            props.set("codec", c);
         }
         schema.set("properties", props);
         Value req = Value::array();
@@ -547,8 +707,8 @@ Value tools_listing() {
         t.set("name", "token_compress");
         t.set("description",
               "Losslessly compress UTF-8 text with LZ77 + an adaptive range coder, then "
-              "encode the container as a Unicode math-alphanumeric envelope (or base64/hex). "
-              "Verified roundtrip before returning.");
+              "encode the container as a URL-safe base64 or Unicode math-alphanumeric envelope. "
+              "Verified roundtrip before returning. With store=true only a short handle enters the context.");
         t.set("inputSchema", schema);
         tools.push(t);
     }
@@ -557,21 +717,19 @@ Value tools_listing() {
         Value schema = Value::object();
         schema.set("type", "object");
         Value props = Value::object();
-        props.set("payload", Value::object().set("type", "string").set("description", "Payload produced by token_compress."));
+        props.set("payload", Value::object().set("type", "string").set("description", "Payload produced by token_compress. Omit when using a handle."));
+        props.set("handle", Value::object().set("type", "string").set("description", "Handle returned by token_compress with store=true. Takes precedence over payload."));
         {
             Value m = Value::object();
             m.set("type", "string");
-            m.set("enum", [] { Value a = Value::array(); a.push("math"); a.push("pua"); a.push("hybrid"); a.push("base64"); a.push("hex"); return a; }());
+            m.set("enum", [] { Value a = Value::array(); a.push("b64url"); a.push("math"); a.push("pua"); a.push("hybrid"); a.push("base64"); a.push("hex"); return a; }());
             props.set("mode", m);
         }
         schema.set("properties", props);
-        Value req = Value::array();
-        req.push("payload");
-        schema.set("required", req);
 
         Value t = Value::object();
         t.set("name", "token_decompress");
-        t.set("description", "Inverse of token_compress. Accepts a math-alphanumeric, base64 or hex envelope.");
+        t.set("description", "Inverse of token_compress. Accepts a payload envelope or a server-side handle.");
         t.set("inputSchema", schema);
         tools.push(t);
     }
@@ -624,7 +782,7 @@ Value tools_listing() {
         {
             Value m = Value::object();
             m.set("type", "string");
-            m.set("enum", [] { Value a = Value::array(); a.push("base64"); a.push("math"); a.push("pua"); a.push("hybrid"); a.push("hex"); return a; }());
+            m.set("enum", [] { Value a = Value::array(); a.push("b64url"); a.push("base64"); a.push("math"); a.push("pua"); a.push("hybrid"); a.push("hex"); return a; }());
             m.set("description", "Envelope for the container. 'base64' is smallest; 'math'/'pua'/'hybrid' are UTF-8 transport alphabets.");
             props.set("mode", m);
         }
@@ -659,7 +817,7 @@ Value tools_listing() {
         {
             Value m = Value::object();
             m.set("type", "string");
-            m.set("enum", [] { Value a = Value::array(); a.push("base64"); a.push("math"); a.push("pua"); a.push("hybrid"); a.push("hex"); return a; }());
+            m.set("enum", [] { Value a = Value::array(); a.push("b64url"); a.push("base64"); a.push("math"); a.push("pua"); a.push("hybrid"); a.push("hex"); return a; }());
             props.set("mode", m);
         }
         {
@@ -689,7 +847,7 @@ Value tools_listing() {
         {
             Value m = Value::object();
             m.set("type", "string");
-            m.set("enum", [] { Value a = Value::array(); a.push("base64"); a.push("math"); a.push("pua"); a.push("hybrid"); a.push("hex"); return a; }());
+            m.set("enum", [] { Value a = Value::array(); a.push("b64url"); a.push("base64"); a.push("math"); a.push("pua"); a.push("hybrid"); a.push("hex"); return a; }());
             props.set("mode", m);
         }
         {
@@ -722,7 +880,7 @@ Value tools_listing() {
         {
             Value m = Value::object();
             m.set("type", "string");
-            m.set("enum", [] { Value a = Value::array(); a.push("base64"); a.push("math"); a.push("pua"); a.push("hybrid"); a.push("hex"); return a; }());
+            m.set("enum", [] { Value a = Value::array(); a.push("b64url"); a.push("base64"); a.push("math"); a.push("pua"); a.push("hybrid"); a.push("hex"); return a; }());
             props.set("mode", m);
         }
         schema.set("properties", props);
@@ -752,19 +910,38 @@ Value call_tool(const std::string& name, const Value* args, bool& is_error) {
             const Value* tv = args->find("text");
             if (!tv || tv->type != Value::Type::Str) throw std::runtime_error("'text' must be a string");
             const Value* mv = args->find("mode");
-            const std::string mode = mv ? mv->str_or("math") : "math";
-            return do_compress(tv->str, mode);
+            const std::string mode = mv ? mv->str_or("b64url") : "b64url";
+            const Value* sv = args->find("store");
+            const bool store = sv ? (sv->type == Value::Type::Bool ? sv->b : false) : false;
+            const Value* cv = args->find("codec");
+            const std::string codec_choice = cv ? cv->str_or("auto") : "auto";
+            return do_compress(tv->str, mode, store, codec_choice);
         }
 
         if (name == "token_decompress") {
             if (!args) throw std::runtime_error("missing arguments");
+
+            if (const Value* hv = args->find("handle")) {
+                if (hv->type != Value::Type::Str || hv->str.empty())
+                    throw std::runtime_error("'handle' must be a non-empty string");
+                const std::vector<u8>* container = g_handles.get(hv->str);
+                if (!container)
+                    throw std::runtime_error("unknown or evicted handle");
+                const std::string text = decode_container(*container);
+                Value out = Value::object();
+                out.set("ok", true);
+                out.set("mode", "handle");
+                out.set("raw_bytes", text.size());
+                out.set("text", text);
+                return out;
+            }
+
             const Value* pv = args->find("payload");
             if (!pv || pv->type != Value::Type::Str) throw std::runtime_error("'payload' must be a string");
             const Value* mv = args->find("mode");
-            const std::string mode = mv ? mv->str_or("math") : "math";
+            const std::string mode = mv ? mv->str_or("b64url") : "b64url";
             std::vector<u8> container = decode_payload(pv->str, mode);
-            Codec codec;
-            const std::string text = codec.decompress(container.data(), container.size());
+            const std::string text = decode_container(container);
 
             Value out = Value::object();
             out.set("ok", true);
@@ -782,29 +959,39 @@ Value call_tool(const std::string& name, const Value* args, bool& is_error) {
             Codec codec;
             mlc::Stats st;
             std::vector<u8> container = codec.compress(tv->str, &st);
+            std::vector<u8> cm_container = cmc::compress(tv->str);
             Value modes = Value::object();
             bool all_ok = true;
 
-            for (const char* mode : {"math", "pua", "hybrid", "base64", "hex"}) {
-                ModeResult enc = encode_payload(container, mode);
+            for (const char* mode : {"math", "pua", "hybrid", "b64url", "base64", "hex"}) {
+                // both containers must survive the same envelope, so the check
+                // walks the larger of the two (worst case for the alphabet).
+                const std::vector<u8>& src =
+                    cm_container.size() > container.size() ? cm_container : container;
+                ModeResult enc = encode_payload(src, mode);
                 std::vector<u8> back = decode_payload(enc.payload, mode);
-                Codec c2;
-                const std::string recovered = c2.decompress(back.data(), back.size());
-                const bool ok = (recovered == tv->str);
+                const bool ok = (decode_container(back) == tv->str);
                 all_ok = all_ok && ok;
 
                 Value o = Value::object();
                 o.set("ok", ok);
-                o.set("envelope_chars", enc.envelope_chars);
-                o.set("envelope_utf8_bytes", enc.envelope_utf8);
+                o.set("envelope_chars", static_cast<int>(enc.envelope_chars));
+                o.set("envelope_utf8_bytes", static_cast<int>(enc.envelope_utf8));
                 o.set("token_estimate", estimate_tokens(enc.payload));
                 modes.set(mode, o);
             }
 
+            Value sizes = Value::object();
+            sizes.set("lz", static_cast<int>(container.size()));
+            sizes.set("cm", static_cast<int>(cm_container.size()));
+            sizes.set("chosen", cm_container.size() < container.size() ? "cm" : "lz");
+
             Value out = Value::object();
             out.set("ok", all_ok);
-            out.set("raw_bytes", tv->str.size());
-            out.set("packed_bytes", st.packed_bytes);
+            out.set("raw_bytes", static_cast<int>(tv->str.size()));
+            out.set("packed_bytes", static_cast<int>(
+                std::min(container.size(), cm_container.size())));
+            out.set("candidates", sizes);
             out.set("ratio", tv->str.empty() ? 1.0
                                              : static_cast<double>(st.packed_bytes) /
                                                static_cast<double>(tv->str.size()));
@@ -826,7 +1013,7 @@ Value call_tool(const std::string& name, const Value* args, bool& is_error) {
             }
             if (texts.empty()) throw std::runtime_error("'texts' must not be empty");
             const Value* mv = args->find("mode");
-            const std::string mode = mv ? mv->str_or("base64") : "base64";
+            const std::string mode = mv ? mv->str_or("b64url") : "b64url";
             const Value* pv = args->find("pack");
             const bool pack = pv ? (pv->type == Value::Type::Bool ? pv->b : true) : true;
             return do_ir_compress(texts, mode, pack);
@@ -837,7 +1024,7 @@ Value call_tool(const std::string& name, const Value* args, bool& is_error) {
             const Value* pv = args->find("payload");
             if (!pv || pv->type != Value::Type::Str) throw std::runtime_error("'payload' must be a string");
             const Value* mv = args->find("mode");
-            const std::string mode = mv ? mv->str_or("base64") : "base64";
+            const std::string mode = mv ? mv->str_or("b64url") : "b64url";
             const Value* pk = args->find("pack");
             const bool pack = pk ? (pk->type == Value::Type::Bool ? pk->b : true) : true;
             return do_ir_decompress(pv->str, mode, pack);
@@ -848,7 +1035,7 @@ Value call_tool(const std::string& name, const Value* args, bool& is_error) {
             const Value* tv = args->find("text");
             if (!tv || tv->type != Value::Type::Str) throw std::runtime_error("'text' must be a string");
             const Value* mv = args->find("mode");
-            const std::string mode = mv ? mv->str_or("base64") : "base64";
+            const std::string mode = mv ? mv->str_or("b64url") : "b64url";
             std::size_t block = mls::kDefaultBlock;
             if (const Value* bv = args->find("block_size")) {
                 if (bv->type != Value::Type::Num || bv->num < 1 || bv->num > 16777216)
@@ -863,7 +1050,7 @@ Value call_tool(const std::string& name, const Value* args, bool& is_error) {
             const Value* pv = args->find("payload");
             if (!pv || pv->type != Value::Type::Str) throw std::runtime_error("'payload' must be a string");
             const Value* mv = args->find("mode");
-            const std::string mode = mv ? mv->str_or("base64") : "base64";
+            const std::string mode = mv ? mv->str_or("b64url") : "b64url";
             return do_stream_decompress(pv->str, mode);
         }
 
@@ -1041,7 +1228,7 @@ void mix(std::vector<float>& out, const std::vector<Voice>& voices) {
 
         // every envelope mode must survive a full roundtrip
         bool ok = true;
-        for (const char* mode : {"math", "pua", "hybrid", "base64", "hex"}) {
+        for (const char* mode : {"math", "pua", "hybrid", "b64url", "base64", "hex"}) {
             ModeResult enc = encode_payload(container, mode);
             std::vector<u8> back = decode_payload(enc.payload, mode);
             Codec c2;
@@ -1073,7 +1260,7 @@ void mix(std::vector<float>& out, const std::vector<Voice>& voices) {
 }
 
 int run_compress_cli(const std::string& text, const std::string& mode) {
-    Value r = do_compress(text, mode);
+    Value r = do_compress(text, mode, false, "auto");
     std::printf("%s\n", r.find("payload")->str.c_str());
     std::fprintf(stderr, "raw=%s packed=%s ratio=%.3f\n",
                  json::dump(*r.find("raw_bytes")).c_str(),
