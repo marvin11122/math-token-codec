@@ -1,0 +1,25 @@
+# build artifacts
+math_token_mcp
+fuzz
+*.o
+*.obj
+*.exe
+
+# sanitizer / debug output
+*.dSYM/
+*.gcda
+*.gcno
+*.gcov
+core
+core.*
+
+# editor / OS noise
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+
+# local scratch
+/tmp/
+*.log
