@@ -1,35 +1,44 @@
 # math-token-codec
 
 A standalone **MCP server** (Model Context Protocol) that losslessly compresses UTF-8
-text and can render the result as a **Unicode Mathematical Alphanumeric** envelope.
-
-No external dependencies. C++20. Single binary. JSON-RPC 2.0 over stdio.
+text, plus a structural IR, a streaming container, and a Rust FFI adapter. No
+third-party dependencies: C++20 for the core, Rust for the adapter, stdio JSON-RPC 2.0
+on the wire.
 
 ```
-raw bytes ──▶ LZ77 (hash chain + lazy parse) ──▶ adaptive binary range coder ──▶ container
-                                                                                    │
-                                            ┌───────────────────────────────────────┤
-                                            ▼                                       ▼
-                                   math envelope (U+)                      base64 / hex
+raw bytes ──▶ LZ77 (hash chain + lazy parse) ──▶ adaptive binary range coder ──▶ MTH1
+                                                        │
+     text ──▶ tokenise ──▶ AST ──▶ hash-consed DAG ──▶ MIR1 (structural IR)
+                                                        │
+     stream ──▶ fixed blocks, each one MTH1 ───────────▶ MTS1 (bounded memory)
+                                                        │
+                                        ┌───────────────┴───────────────┐
+                                        ▼                               ▼
+                               math / pua / hybrid                 base64 / hex
 ```
 
 ## Build
 
 ```sh
-g++ -std=c++20 -O2 -o math_token_mcp main.cpp
+g++ -std=c++20 -O2 -o math_token_mcp main.cpp     # server + CLI
+g++ -std=c++20 -O1 -g -fsanitize=address,undefined -o fuzz fuzz.cpp
+g++ -std=c++20 -O2 -I. -o test_stream test_stream.cpp
+./build_rust.sh                                    # C ABI + cargo test
 ```
 
 ## Run
 
 ```sh
-./math_token_mcp                    # serve MCP on stdio (default)
+./math_token_mcp                    # serve MCP on stdio
 ./math_token_mcp --self-test        # roundtrip + ratio suite
 ./math_token_mcp --bench FILE       # per-file report
-./math_token_mcp --compress "text" math|base64|hex
-./math_token_mcp --decompress "<payload>" math|base64|hex
+./math_token_mcp --compress "text" math|pua|hybrid|base64|hex
+./math_token_mcp --decompress "<payload>" <mode>
 ./math_token_mcp --info             # codec description as JSON
-./bench.sh FILE...                  # head-to-head vs gzip -9 / xz -9e / zstd -19
-python3 test_mcp.py                 # MCP conformance + wire roundtrip tests
+./bench.sh FILE...                  # vs gzip -9 / xz -9e / zstd -19
+python3 test_mcp.py                 # MCP conformance
+python3 test_ir.py                  # IR tools over the wire
+python3 bench_tokens.py             # real BPE token counts (needs tiktoken)
 ```
 
 Register with opencode:
@@ -42,39 +51,54 @@ opencode mcp add math-token-codec --global -- /absolute/path/to/math_token_mcp
 
 | tool | purpose |
 |---|---|
-| `token_compress` | `{text, mode}` → payload + byte accounting + token estimate. Verifies roundtrip before returning. |
+| `token_compress` | `{text, mode}` → payload + byte accounting + token estimate. Roundtrip verified before returning. |
 | `token_decompress` | `{payload, mode}` → original text. |
-| `codec_info` | LZ parameters, entropy coder, exact alphabet, hole-avoidance policy. |
-| `roundtrip_verify` | Compress/decompress/compare in all three modes. |
+| `codec_info` | LZ parameters, entropy coder, alphabet, IR and stream containers. |
+| `roundtrip_verify` | compress/decompress/compare in every envelope mode. |
+| `ir_compress` | one or more documents → structural DAG container, optionally LZ-packed. Reports both candidates and which won. |
+| `ir_decompress` | inverse of `ir_compress`. |
+| `stream_compress` | block-framed streaming compression, memory bounded by block size. |
+| `stream_decompress` | inverse; rejects truncated or corrupt streams. |
 
 ## The Unicode part, and why it is fussy
 
-Unicode's mathematical alphanumeric families are **not uniformly filled**. The
-"plain" families (italic, script, fraktur, double-struck) contain *reserved* slots,
-because legacy letterlike codepoints already occupy those letters — for example
-`U+210E ℎ` is italic small h, so `U+1D455` is reserved and renders as nothing.
+Unicode's mathematical alphanumeric families are **not uniformly filled**. The "plain"
+families contain reserved slots because legacy letterlike codepoints already occupy those
+letters — `U+210E ℎ` *is* italic small h, so `U+1D455` is reserved and renders blank.
 
-The BOLD-ish families are complete. This codec therefore draws its 256-codepoint
-alphabet **only from fully-assigned ranges**, so it can never emit a blank glyph:
+This codec draws its 256-codepoint alphabet only from fully-assigned ranges, with a
+`static_assert` that fails the build if the counts stop summing to 256:
 
 | range | family | count |
 |---|---|---|
 | `U+1D400..1D433` | bold A-Z a-z | 52 |
 | `U+1D434..1D44D` | italic capitals | 26 |
 | `U+1D44E..1D454` | italic a-g | 7 |
-| `U+1D456..1D467` | italic i-z (resumes after the `U+1D455` hole) | 18 |
+| `U+1D456..1D467` | italic i-z (resumes after the hole) | 18 |
 | `U+1D468..1D49B` | bold italic A-Z a-z | 52 |
 | `U+1D4D0..1D503` | bold script A-Z a-z | 52 |
 | `U+1D5A0..1D5D0` | sans-serif A-Z, a-w | 49 |
 | | **total** | **256** |
 
-`static_assert` fails the build if the ranges ever stop summing to 256. The mapping
-is bijective, so `from_math(to_math(x)) == x` for all inputs.
+Three envelopes are available:
+
+| mode | codepoints | UTF-8 per byte | note |
+|---|---|---|---|
+| `math` | `U+1D400`.. | 4 | readable mathematical alphanumerics |
+| `pua` | `U+E000..E0FF` | 3 | BMP Private Use Area, no collision, no glyph |
+| `hybrid` | bold math for `[A-Za-z0-9]`, PUA otherwise | 3–4 | readable where possible |
+| `base64` | ASCII | 1.33 | smallest JSON-safe payload |
+| `hex` | ASCII | 2 | diagnostic |
+
+All are bijective. `fuzz.cpp` proves this for all 256 byte values in all three UTF-8
+alphabets, and proves that a foreign codepoint is rejected rather than mapped.
 
 ## Measured results
 
-Ratios below are `compressed / original`; smaller is better. Reference compressors
-run at maximum settings on identical bytes.
+### Classic file benchmark
+
+Ratios are `compressed / original`; smaller is better. Reference compressors at maximum
+settings on identical bytes.
 
 | file | raw | ours | gzip -9 | xz -9e | zstd -19 |
 |---|---|---|---|---|---|
@@ -84,60 +108,149 @@ run at maximum settings on identical bytes.
 | math_codec.hpp | 31745 | **7799** | 7845 | 7424 | 7500 |
 | `/usr/bin/gzip` (binary) | 102200 | **47122** | 49929 | 43776 | 46881 |
 
-Speed: 107 KB compress + decompress in **~22 ms**.
+Beats `gzip -9` on 4 of 5 files, **loses to `xz -9e` by roughly 4–10 %**. That is
+expected — LZMA adds optimal parsing and a far larger model. No claim is made that this
+beats xz.
 
-**Honest summary:** this beats `gzip -9` on 4 of 5 test files and loses to `xz -9e`
-by roughly 4-10%. That is expected — LZMA adds optimal parsing and a much larger
-model. No claim is made that this beats xz.
+Speed: 107 KB compress + decompress in ~22 ms.
 
-## What the "math mode" is and is not
+### Real BPE tokens (not the heuristic)
 
-The math envelope is a **transport/watermark layer, not an entropy win**. Every
-container byte becomes a 4-byte UTF-8 codepoint, so the payload grows ~4x:
+`bench_tokens.py` calls the server over the wire and counts the actual payload tokens with
+`tiktoken` (`cl100k_base`, `o200k_base`). Corpus: 64 related quadratic formulas.
 
-| mode | payload for a 76-byte string |
-|---|---|
-| base64 | 97 bytes |
-| hex | 141 bytes |
-| math | 281 bytes |
+| representation | payload bytes | `cl100k_base` tokens | `o200k_base` tokens |
+|---|---|---|---|
+| raw text | 1920 | 1134 | 1134 |
+| LZ + base64 | 215 | **208** | **199** |
+| IR (base64, unpacked) | 2554 | 1853 | 1728 |
+| IR + LZ (base64) | 223 | 211 | 200 |
 
-It exists for channels that mangle or strip ASCII, and for marking data as
-unambiguously machine-generated. Use `base64` when you want the smallest JSON-safe
-payload. Do not use `math` expecting a byte reduction — measured against the
-heuristic token model below, it *increases* token counts (189 → 245 on the sample
-in the conformance test). That is stated as a limitation, not a feature.
+Two things follow, and both contradict a comfortable story:
 
-## Token counting is an estimate, not a tokenizer
+1. **The LZ payload is a 5.7× token reduction.** Quoting raw formulas to a model costs
+   1134 tokens; quoting the payload costs ~200.
+2. **The structural IR does not improve on that.** Base64 of an IR container is
+   token-expensive, and the IR container is *larger* than the text it describes.
 
-`token_estimate` uses a documented heuristic:
+### Structural IR vs plain LZ, in bytes
+
+| corpus | plain LZ | IR | IR + LZ | verdict |
+|---|---|---|---|---|
+| 64 formulas, 64 KiB window | **220** | 2554 | 703 | IR+LZ loses by 69 % |
+| 2400 docs, structured filler | **29106** | 295858 | 36633 | loses by 26 % |
+| 1600 docs, incompressible filler > 32 KiB | **85585** | 214837 | 89312 | loses by 4.2 % |
+
+Even the one regime where a global dictionary *must* have an advantage — identical blocks
+separated by more than the 32 KiB LZ window — the IR loses, because its per-token and
+per-gap overhead is larger than the repetition it saves.
+
+`ir_compress` therefore **builds both candidates, verifies both, and emits the smaller
+one**, with `chosen` reporting which. Measured cost of the selector: 1 byte plus the
+framing, and it always picks `plain-lz` on the corpora above. The structural layer is
+retained because it is the substrate for semantic work and because the selector makes it
+provably non-harmful — **not** because it compresses better, which it does not.
+
+### Streaming ratio penalty
+
+13982 bytes of prose, whole-buffer vs block-framed:
+
+| block size | streamed | whole-buffer | penalty |
+|---|---|---|---|
+| 1024 | 2045 | 868 | +135.6 % |
+| 4096 | 1165 | 868 | +34.2 % |
+| 65536 | 880 | 868 | +1.4 % |
+
+Small blocks bound decoder memory tightly and cost ratio. The table is the trade, not an
+excuse.
+
+## Token counting
+
+`token_estimate` in the server is a documented heuristic and is labelled
+`heuristic_v1`. Every response echoes the model string. It is not a tokenizer:
 
 ```
-word (ascii [A-Za-z0-9_]+) : 1 + (len-1)/4 tokens
-other ascii char           : 0.25 tokens
-non-ascii codepoint        : 2.5 tokens
+ascii word [A-Za-z0-9_]  : 1 + (len-1)/4 tokens
+other ascii char         : 0.25 tokens
+non-ascii codepoint      : 2.5 tokens
 ```
 
-Every response echoes the model string so the number can never be mistaken for a
-measurement from a specific BPE vocabulary. There is no tiktoken/HF tokenizer
-dependency here; if you need exact counts, run the text through the real tokenizer
-for your model.
+For real counts use `bench_tokens.py`, which measures actual payloads with `tiktoken`.
 
-## Test status
+## Proof-driven validation
 
-- `./fuzz` — prefix sweep, repeated-byte sweep, 300 randomised trials, all under
-  AddressSanitizer + UndefinedBehaviorSanitizer: clean.
+`fuzz.cpp`, built with AddressSanitizer + UndefinedBehaviorSanitizer, checks properties
+rather than examples:
+
+- **P1** LZ roundtrip over 300 lengths + 200 random inputs.
+- **P2** envelope bijection for all 256 bytes in `math`, `pua`, `hybrid`.
+- **P3** every emitted codepoint decodes to its byte; foreign codepoints are rejected.
+- **P4** IR roundtrip for samples and 150 random formula token strings, including inputs
+  where the structural candidate is rejected and the flat fallback is used.
+- **P5** batch IR roundtrip for random document sets; duplicating one document 32 times
+  does not grow the DAG node table (shared-subexpression property).
+- **P6** determinism: two encodes of the same input are byte-identical.
+- **P7** streaming: arbitrary chunk sizes, including one byte at a time, decode to the
+  same bytes as one-shot.
+- **P8** truncation is never reported complete; corrupted streams are detected
+  (39/40 random single-byte flips; the miss lands in the header's block-size field, which
+  does not affect decoded bytes).
+- **P9** no length prefix of a random input crashes or mismatches.
+
+Current output: `ALL PROPERTIES HOLD`.
+
+Additional suites:
+
 - `python3 test_mcp.py` — initialize / ping / tools.list / tools.call / error codes /
-  all three modes × 6 payload classes (including empty and single byte) /
-  envelope-codepoint validation / tamper detection: **all checks pass**.
-- `--self-test` — roundtrip verified per sample in every mode.
+  all envelope modes × six payload classes / tamper detection: all pass.
+- `python3 test_ir.py` — IR tools over the real stdio wire, all modes, `pack` on and off.
+- `./test_stream` — stream invariants and the measured ratio penalty.
+- `./build_rust.sh` — 8 Rust tests against the C++ static library, including truncation
+  and corruption handling.
+
+## Rust FFI adapter
+
+`capi.cpp` exposes a C ABI (`mlc_compress`, `mlc_decompress`, `mlc_stream_compress`,
+`mlc_stream_decompress`, `mlc_free`, `mlc_version`). No C++ exception crosses the
+boundary; every entry point maps failures to status codes and only writes output pointers
+on success.
+
+`rust/` wraps it with checked safe functions returning `Result<Vec<u8>, CodecError>`.
+`build.rs` emits link directives only, so the crate has **no third-party dependencies**
+and builds offline:
+
+```sh
+./build_rust.sh        # g++ → libmlc.a → cargo build → cargo test
+```
 
 ## Layout
 
 ```
-math_codec.hpp   codec + Unicode alphabet + base64   (no dependencies)
-json_lite.hpp    minimal RFC 8259 JSON               (no dependencies)
-main.cpp         MCP server, tools, CLI, self-test
-fuzz.cpp         sanitizer fuzz harness
-test_mcp.py      MCP conformance tests
-bench.sh         head-to-head vs gzip/xz/zstd
+math_codec.hpp    LZ77 + range coder + envelopes + base64
+json_lite.hpp     minimal RFC 8259 JSON
+math_ir.hpp       tokeniser, parser, hash-consed DAG, MIR1 container
+stream_codec.hpp  MTS1 block framing, incremental encoder/decoder
+main.cpp          MCP server, tools, CLI, self-test
+capi.cpp          C ABI for FFI
+fuzz.cpp          property harness (ASan/UBSan)
+test_stream.cpp   streaming invariants
+test_mcp.py       MCP conformance
+test_ir.py        IR wire tests
+bench_tokens.py   real BPE measurement
+build_rust.sh     FFI build + Rust tests
+rust/             safe Rust bindings
 ```
+
+## What this does not do
+
+- It does not beat xz, and it is not claimed to.
+- The structural IR does not beat plain LZ on any corpus measured here.
+- The math envelope expands bytes ~4×; it is a transport/watermark layer, not a
+  compression win.
+- `token_estimate` is a heuristic; real counts come from `bench_tokens.py`.
+- Exact AST roundtrip preserves syntax, not algebraic equivalence. `a*x^2` and
+  `x*x*a` are different trees, correctly.
+
+## License
+
+MIT — see `LICENSE`.

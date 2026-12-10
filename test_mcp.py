@@ -87,9 +87,10 @@ def main():
     # 4. tools/list
     tl = c.send("tools/list")["result"]["tools"]
     names = sorted(t["name"] for t in tl)
-    check("four tools listed", names ==
-          ["codec_info", "roundtrip_verify", "token_compress", "token_decompress"],
-          str(names))
+    required = ["codec_info", "ir_compress", "ir_decompress", "roundtrip_verify",
+                "stream_compress", "stream_decompress", "token_compress",
+                "token_decompress"]
+    check("all required tools listed", names == required, str(names))
     for t in tl:
         ok = (t["inputSchema"]["type"] == "object" and
               "description" in t and t["description"])

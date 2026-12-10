@@ -1,0 +1,17 @@
+[package]
+name = "math-token-codec"
+version = "1.0.0"
+edition = "2021"
+description = "Safe Rust bindings for the math-token-codec C++20 core"
+license = "MIT"
+build = "build.rs"
+
+[lib]
+name = "math_token_codec"
+path = "src/lib.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = true

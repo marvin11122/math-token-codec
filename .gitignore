@@ -23,3 +23,13 @@ core.*
 # local scratch
 /tmp/
 *.log
+
+# additional build artifacts
+capi.o
+libmlc.a
+test_stream
+bench_ir
+bench_far
+bench_far2
+rust/target/
+rust/Cargo.lock

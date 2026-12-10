@@ -10,6 +10,8 @@
 
 #include "json_lite.hpp"
 #include "math_codec.hpp"
+#include "math_ir.hpp"
+#include "stream_codec.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -124,8 +126,11 @@ struct ModeResult {
 ModeResult encode_payload(const std::vector<u8>& container, const std::string& mode) {
     ModeResult r;
     r.mode = mode;
-    if (mode == "math") {
-        r.payload = Codec::to_math(container);
+    if (mode == "math" || mode == "pua" || mode == "hybrid") {
+        const mlc::Alphabet a = (mode == "math")   ? mlc::Alphabet::Math
+                              : (mode == "pua")    ? mlc::Alphabet::Pua
+                                                   : mlc::Alphabet::Hybrid;
+        r.payload = Codec::to_envelope(a, container);
         r.envelope_chars = container.size();
         r.envelope_utf8 = r.payload.size();
     } else if (mode == "base64") {
@@ -143,7 +148,12 @@ ModeResult encode_payload(const std::vector<u8>& container, const std::string& m
 }
 
 std::vector<u8> decode_payload(const std::string& payload, const std::string& mode) {
-    if (mode == "math") return Codec::from_math(payload);
+    if (mode == "math" || mode == "pua" || mode == "hybrid") {
+        const mlc::Alphabet a = (mode == "math")   ? mlc::Alphabet::Math
+                              : (mode == "pua")    ? mlc::Alphabet::Pua
+                                                   : mlc::Alphabet::Hybrid;
+        return Codec::from_envelope(a, payload);
+    }
     if (mode == "base64") {
         std::vector<u8> v;
         if (!mlc::from_base64(payload, v)) throw std::runtime_error("invalid base64");
@@ -155,6 +165,211 @@ std::vector<u8> decode_payload(const std::string& payload, const std::string& mo
         return v;
     }
     throw std::runtime_error("unknown mode: " + mode);
+}
+
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Structural IR tools.
+//
+// `ir_compress` parses each input document into a precedence-respecting AST,
+// hash-conses the tree into a DAG shared across ALL documents in the call, and
+// emits that DAG. Repeated subtrees are stored once and referenced by id.
+//
+// Two containers are produced and the smaller wins:
+//   flat   (MIR1 mode 3) — token ids + whitespace gaps, no structure
+//   Dag    (MIR1 mode 2) — shared node table + per-document roots + gaps
+// Both are verified against the input before being returned. `pack` then runs
+// the bytes through the LZ + range coder.
+// ─────────────────────────────────────────────────────────────────────────────
+
+// Length-prefixed serialisation of the documents. Used as the "plain" candidate
+// so both candidates carry the same framing overhead and the comparison is fair.
+std::vector<u8> frame_docs(const std::vector<std::string>& docs) {
+    std::vector<u8> out;
+    std::size_t total = 16;
+    for (const std::string& d : docs) total += d.size() + 5;
+    out.reserve(total);
+    mir::detail::put_varint(out, docs.size());
+    for (const std::string& d : docs) {
+        mir::detail::put_varint(out, d.size());
+        out.insert(out.end(), d.begin(), d.end());
+    }
+    return out;
+}
+
+std::vector<std::string> unframe_docs(const std::vector<u8>& in) {
+    std::size_t i = 0;
+    mir::u64 n = 0;
+    if (!mir::detail::get_varint(in, i, n)) throw std::runtime_error("frame: bad document count");
+    if (n > (1ull << 22)) throw std::runtime_error("frame: absurd document count");
+    std::vector<std::string> docs;
+    docs.reserve(static_cast<std::size_t>(n));
+    for (mir::u64 k = 0; k < n; ++k) {
+        mir::u64 len = 0;
+        if (!mir::detail::get_varint(in, i, len)) throw std::runtime_error("frame: bad length");
+        if (i + len > in.size()) throw std::runtime_error("frame: length overruns");
+        docs.emplace_back(reinterpret_cast<const char*>(in.data() + i), static_cast<std::size_t>(len));
+        i += static_cast<std::size_t>(len);
+    }
+    return docs;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Streaming tools. Blocks are compressed and verified independently; peak memory
+// is bounded by the block size, not by the input.
+// ─────────────────────────────────────────────────────────────────────────────
+
+Value do_stream_compress(const std::string& text, const std::string& mode,
+                         std::size_t block_size) {
+    mls::StreamStats st;
+    const std::vector<u8> container = mls::compress(text, block_size, &st);
+
+    // verify before returning
+    mls::StreamStats st2;
+    const std::string back = mls::decompress(container, &st2);
+    if (back != text) throw std::runtime_error("internal error: stream roundtrip mismatch");
+
+    ModeResult enc = encode_payload(container, mode);
+    const double ratio = text.empty() ? 1.0
+                                      : static_cast<double>(container.size()) /
+                                        static_cast<double>(text.size());
+
+    Value out = Value::object();
+    out.set("ok", true);
+    out.set("mode", enc.mode);
+    out.set("payload", enc.payload);
+    out.set("raw_bytes", text.size());
+    out.set("packed_bytes", container.size());
+    out.set("blocks", st.blocks);
+    out.set("ratio", ratio);
+    out.set("savings_pct", (1.0 - ratio) * 100.0);
+    Value tk = Value::object();
+    tk.set("model", kTokenModel);
+    tk.set("before", estimate_tokens(text));
+    tk.set("after", estimate_tokens(enc.payload));
+    out.set("token_estimate", tk);
+    return out;
+}
+
+Value do_stream_decompress(const std::string& payload, const std::string& mode) {
+    const std::vector<u8> container = decode_payload(payload, mode);
+    mls::StreamStats st;
+    const std::string text = mls::decompress(container, &st);
+
+    Value out = Value::object();
+    out.set("ok", true);
+    out.set("mode", mode);
+    out.set("documents", 1);
+    out.set("text", text);
+    out.set("raw_bytes", text.size());
+    out.set("blocks", st.blocks);
+    return out;
+}
+
+Value do_ir_compress(const std::vector<std::string>& texts, const std::string& mode,
+                     bool pack) {
+    // Candidate A: structural DAG (or its flat fallback), then optionally LZ.
+    mir::BatchImage img = mir::ir_encode_batch(texts);
+    if (mir::ir_decode_batch(img.bytes) != texts)
+        throw std::runtime_error("internal error: IR roundtrip mismatch");
+
+    // Candidate B: framing + plain LZ, the same codec without any structural layer.
+    const std::vector<u8> framed = frame_docs(texts);
+    const std::string framed_str(reinterpret_cast<const char*>(framed.data()), framed.size());
+
+    Codec codec;
+    std::vector<u8> lz_ir;
+    std::vector<u8> lz_plain;
+    if (pack) {
+        lz_ir    = codec.compress(std::string(img.bytes.begin(), img.bytes.end()));
+        lz_plain = codec.compress(framed_str);
+    } else {
+        lz_ir    = img.bytes;
+        lz_plain = framed;
+    }
+
+    // selector: 1 = structural container, 0 = plain framed LZ
+    const bool use_ir = (lz_ir.size() <= lz_plain.size());
+    std::vector<u8> container;
+    container.reserve((use_ir ? lz_ir.size() : lz_plain.size()) + 1);
+    container.push_back(use_ir ? 1 : 0);
+    const std::vector<u8>& chosen = use_ir ? lz_ir : lz_plain;
+    container.insert(container.end(), chosen.begin(), chosen.end());
+
+    ModeResult enc = encode_payload(container, mode);
+
+    std::size_t raw = 0;
+    for (const std::string& t : texts) raw += t.size();
+    const double ratio = raw ? static_cast<double>(container.size()) / static_cast<double>(raw)
+                             : 1.0;
+
+    Value out = Value::object();
+    out.set("ok", true);
+    out.set("mode", enc.mode);
+    out.set("payload", enc.payload);
+    out.set("documents", img.docs);
+    out.set("raw_bytes", raw);
+    out.set("ir_bytes", img.bytes.size());
+    out.set("packed_bytes", container.size());
+    out.set("payload_utf8_bytes", enc.envelope_utf8);
+    out.set("used_shared_dag", use_ir && img.structural);
+    out.set("chosen", use_ir ? "structural" : "plain-lz");
+    out.set("structural_candidate_bytes", lz_ir.size());
+    out.set("plain_candidate_bytes", lz_plain.size());
+    out.set("unique_nodes", img.unique_nodes);
+    out.set("node_refs", img.node_refs);
+    out.set("flat_ir_bytes", img.flat_bytes);
+    out.set("structural_ir_bytes", img.structural_bytes);
+    out.set("ratio", ratio);
+    out.set("savings_pct", (1.0 - ratio) * 100.0);
+
+    std::string joined;
+    for (auto& t : texts) joined += t;
+    Value tk = Value::object();
+    tk.set("model", kTokenModel);
+    tk.set("before", estimate_tokens(joined));
+    tk.set("after", estimate_tokens(enc.payload));
+    out.set("token_estimate", tk);
+    return out;
+}
+
+Value do_ir_decompress(const std::string& payload, const std::string& mode, bool pack) {
+    std::vector<u8> container = decode_payload(payload, mode);
+    if (container.empty()) throw std::runtime_error("empty container");
+
+    const u8 selector = container[0];
+    std::vector<u8> body(container.begin() + 1, container.end());
+
+    std::vector<std::string> docs;
+    if (selector == 0) {
+        std::vector<u8> bytes = body;
+        if (pack) {
+            Codec codec;
+            const std::string raw = codec.decompress(body.data(), body.size());
+            bytes.assign(raw.begin(), raw.end());
+        }
+        docs = unframe_docs(bytes);
+    } else if (selector == 1) {
+        std::vector<u8> ir_bytes = body;
+        if (pack) {
+            Codec codec;
+            const std::string raw = codec.decompress(body.data(), body.size());
+            ir_bytes.assign(raw.begin(), raw.end());
+        }
+        docs = mir::ir_decode_batch(ir_bytes);
+    } else {
+        throw std::runtime_error("unknown container selector");
+    }
+
+    Value arr = Value::array();
+    for (const std::string& d : docs) arr.push(d);
+
+    Value out = Value::object();
+    out.set("ok", true);
+    out.set("mode", mode);
+    out.set("documents", docs.size());
+    out.set("texts", arr);
+    return out;
 }
 
 Value do_compress(const std::string& text, const std::string& mode) {
@@ -243,6 +458,25 @@ Value codec_info() {
     ent.set("learning_rate_move_bits", 3);
     ent.set("stored_model", false);
 
+    Value ir = Value::object();
+    ir.set("container", "MIR1");
+    ir.set("modes",
+            "0=flat single document, 1=structural single document, "
+            "2=batch DAG, 3=batch flat");
+    ir.set("dedup", "hash-consed canonical nodes keyed by (kind, ordered token/child items); "
+                    "whitespace is not part of the key, so equal structure with different "
+                    "spacing collapses to one node");
+    ir.set("per_document_fallback", true);
+    ir.set("selection", "structural and plain-LZ candidates are both built, verified, and the "
+                        "smaller complete container is emitted; 'chosen' reports which");
+
+    Value stream = Value::object();
+    stream.set("container", "MTS1");
+    stream.set("default_block", 65536);
+    stream.set("memory", "bounded by block size; matches never cross block boundaries");
+    stream.set("integrity", "each block is decompressed and length-checked while decoding; "
+                            "truncation and corruption are rejected");
+
     Value out = Value::object();
     out.set("name", kServerName);
     out.set("version", kServerVersion);
@@ -251,6 +485,8 @@ Value codec_info() {
     out.set("lz", lz);
     out.set("entropy", ent);
     out.set("math_alphabet", alpha);
+    out.set("structural_ir", ir);
+    out.set("stream", stream);
     out.set("token_model", kTokenModel);
     out.set("note",
             "the math envelope is a transport/watermark layer, not an entropy win: "
@@ -298,8 +534,8 @@ Value tools_listing() {
         {
             Value m = Value::object();
             m.set("type", "string");
-            m.set("enum", [] { Value a = Value::array(); a.push("math"); a.push("base64"); a.push("hex"); return a; }());
-            m.set("description", "Envelope encoding. 'math' emits Unicode mathematical alphanumerics; 'base64' is the smallest JSON-safe form; 'hex' is diagnostic.");
+            m.set("enum", [] { Value a = Value::array(); a.push("math"); a.push("pua"); a.push("hybrid"); a.push("base64"); a.push("hex"); return a; }());
+            m.set("description", "Envelope alphabet. 'math' = Mathematical Alphanumeric Symbols (4 UTF-8 bytes/char, readable). 'pua' = BMP Private Use Area U+E000..U+E0FF (3 bytes/char, no collision, no glyph). 'hybrid' = math bold homoglyph for ASCII alphanumerics plus PUA for everything else (readable where possible). 'base64' = smallest JSON-safe payload. 'hex' = diagnostic.");
             props.set("mode", m);
         }
         schema.set("properties", props);
@@ -325,7 +561,7 @@ Value tools_listing() {
         {
             Value m = Value::object();
             m.set("type", "string");
-            m.set("enum", [] { Value a = Value::array(); a.push("math"); a.push("base64"); a.push("hex"); return a; }());
+            m.set("enum", [] { Value a = Value::array(); a.push("math"); a.push("pua"); a.push("hybrid"); a.push("base64"); a.push("hex"); return a; }());
             props.set("mode", m);
         }
         schema.set("properties", props);
@@ -364,6 +600,139 @@ Value tools_listing() {
         Value t = Value::object();
         t.set("name", "roundtrip_verify");
         t.set("description", "Compress, decompress and compare against the original in every envelope mode. Returns per-mode byte counts and token estimates.");
+        t.set("inputSchema", schema);
+        tools.push(t);
+    }
+
+
+    {
+        Value schema = Value::object();
+        schema.set("type", "object");
+        Value props = Value::object();
+
+        Value texts = Value::object();
+        texts.set("type", "array");
+        Value items = Value::object();
+        items.set("type", "string");
+        texts.set("items", items);
+        texts.set("description",
+                  "Mathematical expressions or any tokenisable text. All documents share one "
+                  "subexpression dictionary, so identical subtrees are stored once across the "
+                  "whole batch.");
+        props.set("texts", texts);
+
+        {
+            Value m = Value::object();
+            m.set("type", "string");
+            m.set("enum", [] { Value a = Value::array(); a.push("base64"); a.push("math"); a.push("pua"); a.push("hybrid"); a.push("hex"); return a; }());
+            m.set("description", "Envelope for the container. 'base64' is smallest; 'math'/'pua'/'hybrid' are UTF-8 transport alphabets.");
+            props.set("mode", m);
+        }
+        {
+            Value p = Value::object();
+            p.set("type", "boolean");
+            p.set("description", "Also run the IR container through the LZ77 + range coder (default true).");
+            props.set("pack", p);
+        }
+
+        schema.set("properties", props);
+        Value req = Value::array();
+        req.push("texts");
+        schema.set("required", req);
+
+        Value t = Value::object();
+        t.set("name", "ir_compress");
+        t.set("description",
+              "Structural compression with self-diagnosis: parse documents into ASTs, hash-cons "
+              "repeated subtrees into one DAG shared across the batch, and also compute the plain "
+              "LZ candidate. The SMALLER container wins and 'chosen' reports which one. The "
+              "structural layer is therefore never allowed to make the payload bigger. Verified roundtrip.");
+        t.set("inputSchema", schema);
+        tools.push(t);
+    }
+
+    {
+        Value schema = Value::object();
+        schema.set("type", "object");
+        Value props = Value::object();
+        props.set("payload", Value::object().set("type", "string").set("description", "Payload from ir_compress."));
+        {
+            Value m = Value::object();
+            m.set("type", "string");
+            m.set("enum", [] { Value a = Value::array(); a.push("base64"); a.push("math"); a.push("pua"); a.push("hybrid"); a.push("hex"); return a; }());
+            props.set("mode", m);
+        }
+        {
+            Value p = Value::object();
+            p.set("type", "boolean");
+            p.set("description", "Whether the container was LZ-packed (must match the encoder).");
+            props.set("pack", p);
+        }
+        schema.set("properties", props);
+        Value req = Value::array();
+        req.push("payload");
+        schema.set("required", req);
+
+        Value t = Value::object();
+        t.set("name", "ir_decompress");
+        t.set("description", "Inverse of ir_compress. Returns the list of original documents.");
+        t.set("inputSchema", schema);
+        tools.push(t);
+    }
+
+
+    {
+        Value schema = Value::object();
+        schema.set("type", "object");
+        Value props = Value::object();
+        props.set("text", Value::object().set("type", "string").set("description", "Text to compress as a stream."));
+        {
+            Value m = Value::object();
+            m.set("type", "string");
+            m.set("enum", [] { Value a = Value::array(); a.push("base64"); a.push("math"); a.push("pua"); a.push("hybrid"); a.push("hex"); return a; }());
+            props.set("mode", m);
+        }
+        {
+            Value b = Value::object();
+            b.set("type", "number");
+            b.set("description", "Block size in bytes (default 65536). Smaller blocks bound decoder memory more tightly and cost ratio.");
+            props.set("block_size", b);
+        }
+        schema.set("properties", props);
+        Value req = Value::array();
+        req.push("text");
+        schema.set("required", req);
+
+        Value t = Value::object();
+        t.set("name", "stream_compress");
+        t.set("description",
+              "Block-framed streaming compression (MTS1). Each block is compressed and verified "
+              "independently, so decoding can proceed block by block with memory bounded by the "
+              "block size. Matches cannot cross block boundaries; the ratio penalty is real and "
+              "is not hidden.");
+        t.set("inputSchema", schema);
+        tools.push(t);
+    }
+
+    {
+        Value schema = Value::object();
+        schema.set("type", "object");
+        Value props = Value::object();
+        props.set("payload", Value::object().set("type", "string").set("description", "Payload from stream_compress."));
+        {
+            Value m = Value::object();
+            m.set("type", "string");
+            m.set("enum", [] { Value a = Value::array(); a.push("base64"); a.push("math"); a.push("pua"); a.push("hybrid"); a.push("hex"); return a; }());
+            props.set("mode", m);
+        }
+        schema.set("properties", props);
+        Value req = Value::array();
+        req.push("payload");
+        schema.set("required", req);
+
+        Value t = Value::object();
+        t.set("name", "stream_decompress");
+        t.set("description", "Inverse of stream_compress. Rejects truncated or corrupt streams.");
         t.set("inputSchema", schema);
         tools.push(t);
     }
@@ -416,7 +785,7 @@ Value call_tool(const std::string& name, const Value* args, bool& is_error) {
             Value modes = Value::object();
             bool all_ok = true;
 
-            for (const char* mode : {"math", "base64", "hex"}) {
+            for (const char* mode : {"math", "pua", "hybrid", "base64", "hex"}) {
                 ModeResult enc = encode_payload(container, mode);
                 std::vector<u8> back = decode_payload(enc.payload, mode);
                 Codec c2;
@@ -443,6 +812,59 @@ Value call_tool(const std::string& name, const Value* args, bool& is_error) {
             out.set("token_model", kTokenModel);
             out.set("modes", modes);
             return out;
+        }
+
+        if (name == "ir_compress") {
+            if (!args) throw std::runtime_error("missing arguments");
+            const Value* tv = args->find("texts");
+            if (!tv || tv->type != Value::Type::Arr) throw std::runtime_error("'texts' must be an array of strings");
+            std::vector<std::string> texts;
+            texts.reserve(tv->arr.size());
+            for (const Value& v : tv->arr) {
+                if (v.type != Value::Type::Str) throw std::runtime_error("'texts' must contain only strings");
+                texts.push_back(v.str);
+            }
+            if (texts.empty()) throw std::runtime_error("'texts' must not be empty");
+            const Value* mv = args->find("mode");
+            const std::string mode = mv ? mv->str_or("base64") : "base64";
+            const Value* pv = args->find("pack");
+            const bool pack = pv ? (pv->type == Value::Type::Bool ? pv->b : true) : true;
+            return do_ir_compress(texts, mode, pack);
+        }
+
+        if (name == "ir_decompress") {
+            if (!args) throw std::runtime_error("missing arguments");
+            const Value* pv = args->find("payload");
+            if (!pv || pv->type != Value::Type::Str) throw std::runtime_error("'payload' must be a string");
+            const Value* mv = args->find("mode");
+            const std::string mode = mv ? mv->str_or("base64") : "base64";
+            const Value* pk = args->find("pack");
+            const bool pack = pk ? (pk->type == Value::Type::Bool ? pk->b : true) : true;
+            return do_ir_decompress(pv->str, mode, pack);
+        }
+
+        if (name == "stream_compress") {
+            if (!args) throw std::runtime_error("missing arguments");
+            const Value* tv = args->find("text");
+            if (!tv || tv->type != Value::Type::Str) throw std::runtime_error("'text' must be a string");
+            const Value* mv = args->find("mode");
+            const std::string mode = mv ? mv->str_or("base64") : "base64";
+            std::size_t block = mls::kDefaultBlock;
+            if (const Value* bv = args->find("block_size")) {
+                if (bv->type != Value::Type::Num || bv->num < 1 || bv->num > 16777216)
+                    throw std::runtime_error("'block_size' must be a number between 1 and 16777216");
+                block = static_cast<std::size_t>(bv->num);
+            }
+            return do_stream_compress(tv->str, mode, block);
+        }
+
+        if (name == "stream_decompress") {
+            if (!args) throw std::runtime_error("missing arguments");
+            const Value* pv = args->find("payload");
+            if (!pv || pv->type != Value::Type::Str) throw std::runtime_error("'payload' must be a string");
+            const Value* mv = args->find("mode");
+            const std::string mode = mv ? mv->str_or("base64") : "base64";
+            return do_stream_decompress(pv->str, mode);
         }
 
         throw std::runtime_error("unknown tool: " + name);
@@ -619,7 +1041,7 @@ void mix(std::vector<float>& out, const std::vector<Voice>& voices) {
 
         // every envelope mode must survive a full roundtrip
         bool ok = true;
-        for (const char* mode : {"math", "base64", "hex"}) {
+        for (const char* mode : {"math", "pua", "hybrid", "base64", "hex"}) {
             ModeResult enc = encode_payload(container, mode);
             std::vector<u8> back = decode_payload(enc.payload, mode);
             Codec c2;

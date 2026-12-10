@@ -106,6 +106,129 @@ static_assert(kMapComplete, "math alphanumeric map must cover exactly 256 codepo
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Envelope alphabets.
+//
+// Three bijective 256-codepoint alphabets, selectable per call:
+//
+//   Math   — the 256 fully-assigned Mathematical Alphanumeric Symbols above.
+//            Every codepoint is 4 UTF-8 bytes.
+//
+//   Pua    — BMP Private Use Area, U+E000..U+E0FF. Reserved for private
+//            agreement by the Unicode Standard, so it can never collide with
+//            real text. Every codepoint is 3 UTF-8 bytes (25% smaller envelope
+//            than Math) but has no standard glyph, so it renders as tofu in
+//            most fonts.
+//
+//   Hybrid — "homoglyph where it reads, private space where it does not":
+//            ASCII letters and digits become the bold math homoglyph of the
+//            SAME character ('A' -> 𝐀 U+1D400, 'a' -> 𝐚 U+1D41A,
+//            '0' -> 𝟎 U+1D7CE), so alphanumeric text stays visually identical
+//            and readable. Every other byte value maps into U+E100..U+E1C1 in
+//            the Private Use Area. Always bijective, 194 + 62 = 256.
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum class Alphabet { Math = 0, Pua = 1, Hybrid = 2 };
+
+namespace detail {
+
+inline constexpr char32_t kPuaBase     = 0xE000u;  // BMP PUA, 6400 codepoints available
+inline constexpr char32_t kHybridBase  = 0xE100u;  // above the plain Pua alphabet
+inline constexpr char32_t kMathBoldCap = 0x1D400u; // 𝐀
+inline constexpr char32_t kMathBoldLow = 0x1D41Au; // 𝐚
+inline constexpr char32_t kMathBoldDig = 0x1D7CEu; // 𝟎
+
+[[nodiscard]] inline constexpr bool is_alnum_ascii(int b) noexcept {
+    return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9');
+}
+
+// number of non-alphanumeric byte values strictly below b
+[[nodiscard]] inline constexpr std::array<int, 256> build_hybrid_slot() {
+    std::array<int, 256> t{};
+    int idx = 0;
+    for (int b = 0; b < 256; ++b) {
+        t[b] = idx;
+        if (!is_alnum_ascii(b)) ++idx;
+    }
+    return t;
+}
+
+inline constexpr std::size_t kHybridExtra = [] {
+    std::size_t n = 0;
+    for (int b = 0; b < 256; ++b)
+        if (!is_alnum_ascii(b)) ++n;
+    return n;   // must be 194
+}();
+static_assert(kHybridExtra == 194, "hybrid alphabet accounting changed");
+
+// PUA slot -> byte value, ascending order of the non-alphanumeric bytes
+[[nodiscard]] inline constexpr std::array<u8, kHybridExtra> build_hybrid_rev() {
+    std::array<u8, kHybridExtra> t{};
+    std::size_t idx = 0;
+    for (int b = 0; b < 256; ++b)
+        if (!is_alnum_ascii(b)) t[idx++] = static_cast<u8>(b);
+    return t;
+}
+
+inline constexpr std::array<int, 256> kHybridSlot = build_hybrid_slot();
+inline constexpr std::array<u8, kHybridExtra> kHybridRev = build_hybrid_rev();
+
+} // namespace detail
+
+[[nodiscard]] inline const char* alphabet_name(Alphabet a) noexcept {
+    switch (a) {
+        case Alphabet::Math:   return "math";
+        case Alphabet::Pua:    return "pua";
+        case Alphabet::Hybrid: return "hybrid";
+    }
+    return "?";
+}
+
+[[nodiscard]] inline char32_t alphabet_glyph(Alphabet a, u8 b) noexcept {
+    switch (a) {
+        case Alphabet::Math:
+            return byte_to_glyph(b);
+        case Alphabet::Pua:
+            return detail::kPuaBase + static_cast<char32_t>(b);
+        case Alphabet::Hybrid:
+            if (b >= 'A' && b <= 'Z') return detail::kMathBoldCap + static_cast<char32_t>(b - 'A');
+            if (b >= 'a' && b <= 'z') return detail::kMathBoldLow + static_cast<char32_t>(b - 'a');
+            if (b >= '0' && b <= '9') return detail::kMathBoldDig + static_cast<char32_t>(b - '0');
+            return detail::kHybridBase + static_cast<char32_t>(detail::kHybridSlot[b]);
+    }
+    return 0;
+}
+
+// -1 when cp is not a member of the alphabet
+[[nodiscard]] inline int alphabet_byte(Alphabet a, char32_t cp) noexcept {
+    switch (a) {
+        case Alphabet::Math:
+            return glyph_to_byte(cp);
+        case Alphabet::Pua:
+            return (cp >= detail::kPuaBase && cp <= detail::kPuaBase + 0xFFu)
+                       ? static_cast<int>(cp - detail::kPuaBase)
+                       : -1;
+        case Alphabet::Hybrid:
+            if (cp >= detail::kMathBoldCap && cp < detail::kMathBoldCap + 26u)
+                return 'A' + static_cast<int>(cp - detail::kMathBoldCap);
+            if (cp >= detail::kMathBoldLow && cp < detail::kMathBoldLow + 26u)
+                return 'a' + static_cast<int>(cp - detail::kMathBoldLow);
+            if (cp >= detail::kMathBoldDig && cp < detail::kMathBoldDig + 10u)
+                return '0' + static_cast<int>(cp - detail::kMathBoldDig);
+            if (cp >= detail::kHybridBase && cp < detail::kHybridBase + detail::kHybridExtra)
+                return detail::kHybridRev[static_cast<std::size_t>(cp - detail::kHybridBase)];
+            return -1;
+    }
+    return -1;
+}
+
+[[nodiscard]] inline std::size_t glyph_utf8_len(char32_t cp) noexcept {
+    if (cp < 0x80)    return 1;
+    if (cp < 0x800)   return 2;
+    if (cp < 0x10000) return 3;
+    return 4;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // UTF-8
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -572,26 +695,36 @@ public:
         return out;
     }
 
-    // ── math envelope ────────────────────────────────────────────────────────
-    static std::string to_math(const std::vector<u8>& bytes) {
+    // ── envelopes ────────────────────────────────────────────────────────────
+    static std::string to_envelope(Alphabet a, const std::vector<u8>& bytes) {
         std::string out;
         out.reserve(bytes.size() * 4);
-        for (u8 b : bytes) append_utf8(out, byte_to_glyph(b));
+        for (u8 b : bytes) append_utf8(out, alphabet_glyph(a, b));
         return out;
     }
 
-    static std::vector<u8> from_math(const std::string& text) {
+    static std::vector<u8> from_envelope(Alphabet a, const std::string& text) {
         std::vector<char32_t> cps;
         if (!decode_utf8(text, cps)) throw std::runtime_error("envelope is not valid UTF-8");
         std::vector<u8> out;
         out.reserve(cps.size());
         for (char32_t cp : cps) {
-            const int b = glyph_to_byte(cp);
-            if (b < 0) throw std::runtime_error("codepoint outside math alphabet");
+            const int b = alphabet_byte(a, cp);
+            if (b < 0) throw std::runtime_error(
+                std::string("codepoint outside the ") + alphabet_name(a) + " alphabet");
             out.push_back(static_cast<u8>(b));
         }
         return out;
     }
+
+    // kept for source compatibility with earlier callers
+    static std::string to_math(const std::vector<u8>& bytes) {
+        return to_envelope(Alphabet::Math, bytes);
+    }
+    static std::vector<u8> from_math(const std::string& text) {
+        return from_envelope(Alphabet::Math, text);
+    }
+    static std::size_t glyph_utf8_size(std::size_t n) { return n * 4; }
 
 private:
     // ── literals: 3-model probability mix ────────────────────────────────────
