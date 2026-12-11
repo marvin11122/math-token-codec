@@ -145,7 +145,39 @@ private:
         while (i_ < s_.size()) {
             char c = s_[i_++];
             if (c == '"') return true;
-            if (c != '\\') { out.push_back(c); continue; }
+            if (c != '\\') {
+                const unsigned char uc = static_cast<unsigned char>(c);
+                // RFC 8259: control characters must be escaped, never raw.
+                if (uc < 0x20) return fail("control character in string");
+                if (uc >= 0x80) {
+                    // Raw bytes must form one strict RFC 3629 sequence.
+                    // Copying them verbatim would let invalid UTF-8 (overlongs,
+                    // CESU-8 surrogates, truncations) through this parser
+                    // while strict parsers reject it — a parser differential.
+                    std::size_t len = 0;
+                    std::uint32_t cp = 0;
+                    if ((uc & 0xE0) == 0xC0)      { len = 2; cp = uc & 0x1F; }
+                    else if ((uc & 0xF0) == 0xE0) { len = 3; cp = uc & 0x0F; }
+                    else if ((uc & 0xF8) == 0xF0) { len = 4; cp = uc & 0x07; }
+                    else return fail("invalid UTF-8 in string");
+                    if (i_ + len - 1 > s_.size()) return fail("truncated UTF-8 in string");
+                    for (std::size_t k = 1; k < len; ++k) {
+                        const unsigned char cc = static_cast<unsigned char>(s_[i_ + k - 1]);
+                        if ((cc & 0xC0) != 0x80) return fail("invalid UTF-8 in string");
+                        cp = (cp << 6) | (cc & 0x3F);
+                    }
+                    if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) ||
+                        (len == 4 && cp < 0x10000))
+                        return fail("overlong UTF-8 in string");
+                    if (cp >= 0xD800 && cp <= 0xDFFF) return fail("surrogate in UTF-8 string");
+                    if (cp > 0x10FFFF) return fail("code point past U+10FFFF in string");
+                    out.push_back(c);
+                    for (std::size_t k = 1; k < len; ++k) out.push_back(s_[i_++]);
+                    continue;
+                }
+                out.push_back(c);
+                continue;
+            }
             if (i_ >= s_.size()) return fail("bad escape");
             char e = s_[i_++];
             switch (e) {
@@ -160,13 +192,19 @@ private:
                 case 'u': {
                     std::uint32_t cp = 0;
                     if (!read_hex4(cp)) return false;
-                    if (cp >= 0xD800 && cp <= 0xDBFF && i_ + 1 < s_.size() &&
-                        s_[i_] == '\\' && s_[i_ + 1] == 'u') {
+                    if (cp >= 0xD800 && cp <= 0xDBFF) {
+                        // High surrogate: only valid as a pair. Appending it
+                        // raw would emit CESU-8 (invalid UTF-8) from append_utf8.
+                        if (!(i_ + 1 < s_.size() && s_[i_] == '\\' && s_[i_ + 1] == 'u'))
+                            return fail("unpaired high surrogate");
                         i_ += 2;
                         std::uint32_t lo = 0;
                         if (!read_hex4(lo)) return false;
-                        if (lo >= 0xDC00 && lo <= 0xDFFF)
-                            cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                        if (!(lo >= 0xDC00 && lo <= 0xDFFF))
+                            return fail("unpaired high surrogate");
+                        cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                    } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                        return fail("unpaired low surrogate");
                     }
                     append_utf8(out, cp);
                     break;

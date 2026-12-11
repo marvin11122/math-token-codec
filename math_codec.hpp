@@ -269,6 +269,17 @@ inline bool decode_utf8(const std::string& in, std::vector<char32_t>& out) {
             if ((cc & 0xC0) != 0x80) return false;
             cp = (cp << 6) | (cc & 0x3F);
         }
+        // Strict RFC 3629: one canonical encoding per scalar value. Without
+        // these checks an overlong alias (e.g. a 4-byte encoding of a PUA
+        // glyph) decodes to the same codepoint as the canonical form, i.e.
+        // two different byte strings mean the same payload — ambiguous
+        // decoding / silent aliasing. Surrogates (CESU-8) and values past
+        // U+10FFFF are not Unicode scalar values and are likewise refused.
+        if (extra == 1 && cp < 0x80) return false;        // overlong 2-byte
+        if (extra == 2 && cp < 0x800) return false;       // overlong 3-byte
+        if (extra == 3 && cp < 0x10000) return false;     // overlong 4-byte
+        if (cp >= 0xD800 && cp <= 0xDFFF) return false;   // surrogate half
+        if (cp > 0x10FFFF) return false;                  // past Unicode range
         i += static_cast<std::size_t>(extra) + 1;
         out.push_back(cp);
     }

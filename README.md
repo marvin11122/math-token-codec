@@ -23,6 +23,7 @@ raw bytes ──▶ LZ77 (hash chain + lazy parse) ──▶ adaptive binary ran
 g++ -std=c++20 -O2 -o math_token_mcp main.cpp -lssl -lcrypto   # server + CLI (needs OpenSSL; httplib.h is vendored)
 g++ -std=c++20 -O1 -g -fsanitize=address,undefined -o fuzz fuzz.cpp
 g++ -std=c++20 -O2 -I. -o test_stream test_stream.cpp
+g++ -std=c++20 -O1 -g -fsanitize=address,undefined -I. -o test_encoding test_encoding.cpp  # strict UTF-8/JSON adversarial tests
 ./build_rust.sh                                    # C ABI + cargo test
 ```
 
