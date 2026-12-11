@@ -68,6 +68,25 @@ opencode mcp add math-token-codec --global -- /absolute/path/to/math_token_mcp
 ### Using the Google API heavily without bleeding tokens or quota
 
 1. One-time: `google_oauth {action:"authorize_url", client_id, redirect_uri:"http://127.0.0.1:8080/callback"}` → approve in browser → `google_oauth {action:"exchange_code", code, client_id, client_secret, redirect_uri}`. (Or paste a token from the OAuth2 playground via `set_token`.) Tokens live in server memory only; the `client_secret` is never echoed back.
+
+#### Getting your own Google OAuth client (2 minutes, free)
+
+Real Google calls require **your own** OAuth client — that's Google's rule, not ours:
+
+1. https://console.cloud.google.com → create/select a project.
+2. **APIs & Services → Library**: enable what you need (e.g. Drive API, Gmail API, YouTube Data API v3).
+3. **APIs & Services → OAuth consent screen**: External → fill name/support email → add your own email as a test user.
+4. **APIs & Services → Credentials → Create credentials → OAuth client ID → Desktop app**. Copy `client_id` and `client_secret`. Treat the secret like a password; never commit it.
+5. Loopback redirect used across this whole flow: `http://127.0.0.1:8080/callback` (desktop clients accept loopback redirects; pass the identical string to `authorize_url` and `exchange_code`).
+
+Fastest path without a client of your own: https://developers.google.com/oauthplayground → pick scopes → Exchange for tokens → copy the access token into `google_oauth {action:"set_token", access_token:…}`. It expires after ~1 h, but proves the whole pipeline immediately.
+
+The browser redirect lands on `127.0.0.1`, which the stdio MCP server cannot receive — use the vendored one-shot listener for step 1→2:
+
+```sh
+python3 oauth_callback.py --client-id "$GOOGLE_CLIENT_ID" --client-secret "$GOOGLE_CLIENT_SECRET"
+# prints the ?code= and a ready-to-paste exchange_code call
+```
 2. Then just call e.g. `google_api {endpoint:"/drive/v3/files", auto_paginate:true, max_pages:20, store:true, query:{q:"mimeType='application/pdf'", fields:"files(id,name,mimeType)", pageSize:100}}`. The server flips through every page, caches each response compressed, and hands back a handle plus 3 preview items. Asking again is a cache hit — **zero Google requests**.
 3. `fields=` partial responses are the cheapest lever of all: ask Google only for the keys you need.
 
