@@ -20,7 +20,7 @@ raw bytes ──▶ LZ77 (hash chain + lazy parse) ──▶ adaptive binary ran
 ## Build
 
 ```sh
-g++ -std=c++20 -O2 -o math_token_mcp main.cpp     # server + CLI
+g++ -std=c++20 -O2 -o math_token_mcp main.cpp -lssl -lcrypto   # server + CLI (needs OpenSSL; httplib.h is vendored)
 g++ -std=c++20 -O1 -g -fsanitize=address,undefined -o fuzz fuzz.cpp
 g++ -std=c++20 -O2 -I. -o test_stream test_stream.cpp
 ./build_rust.sh                                    # C ABI + cargo test
@@ -59,6 +59,19 @@ opencode mcp add math-token-codec --global -- /absolute/path/to/math_token_mcp
 | `ir_decompress` | inverse of `ir_compress`. |
 | `stream_compress` | block-framed streaming compression, memory bounded by block size. |
 | `stream_decompress` | inverse; rejects truncated or corrupt streams. |
+| `http_request` | generic HTTP client (TLS via vendored httplib + OpenSSL) with a compressed server-side response cache. Repeat calls cost no network. Bodies > 4 KB return preview + handle instead of flooding the context. |
+| `google_oauth` | server-side Google OAuth2 token store by label: `authorize_url` → `exchange_code`, or `set_token` for a token obtained elsewhere. Auto-refresh; the model never needs to see the access token. |
+| `google_api` | call any Google API (`/drive/v3/files`, `/gmail/v1/...`, `/youtube/v3/...`) with the stored token attached. `auto_paginate` aggregates all pages **server-side** into one list; `store=true` keeps even that out of the context (handle + preview). Responses are cache-backed, so re-asking costs no quota. |
+| `cache_stats` | sizes of HTTP cache / handle store / stored token labels. |
+| `cache_clear` | clear `http`, `handles`, `tokens`, or `all`. |
+
+### Using the Google API heavily without bleeding tokens or quota
+
+1. One-time: `google_oauth {action:"authorize_url", client_id, redirect_uri:"http://127.0.0.1:8080/callback"}` → approve in browser → `google_oauth {action:"exchange_code", code, client_id, client_secret, redirect_uri}`. (Or paste a token from the OAuth2 playground via `set_token`.) Tokens live in server memory only; the `client_secret` is never echoed back.
+2. Then just call e.g. `google_api {endpoint:"/drive/v3/files", auto_paginate:true, max_pages:20, store:true, query:{q:"mimeType='application/pdf'", fields:"files(id,name,mimeType)", pageSize:100}}`. The server flips through every page, caches each response compressed, and hands back a handle plus 3 preview items. Asking again is a cache hit — **zero Google requests**.
+3. `fields=` partial responses are the cheapest lever of all: ask Google only for the keys you need.
+
+Limits, honestly: cache, handles and tokens are process-local (gone on restart), TLS verification is on, and non-JSON endpoints (file downloads/exports) go through `http_request`.
 
 ## The Unicode part, and why it is fussy
 

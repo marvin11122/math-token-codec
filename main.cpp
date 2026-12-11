@@ -5,7 +5,7 @@
 //   * codec     : LZ77 hash-chain + adaptive order-1 binary range coder
 //   * envelope  : every byte -> one assigned math-alphanumeric codepoint (bijective)
 //
-// Build: g++ -std=c++20 -O2 -o math_token_mcp main.cpp
+// Build: g++ -std=c++20 -O2 -o math_token_mcp main.cpp -lssl -lcrypto   (httplib.h vendored, needs OpenSSL)
 // Modes: (no args) serve MCP on stdio | --self-test | --compress T | --decompress P
 
 #include "json_lite.hpp"
@@ -14,7 +14,13 @@
 #include "stream_codec.hpp"
 #include "cm.hpp"
 
+#define CPPHTTPLIB_OPENSSL_SUPPORT
+#include "httplib.h"
+
+#include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <ctime>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -629,7 +635,15 @@ Value codec_info() {
     out.set("magic", "MTH1");
     out.set("lossless", true);
     out.set("lz", lz);
+    Value proxy = Value::object();
+    proxy.set("tools", "http_request, google_oauth, google_api, cache_stats, cache_clear");
+    proxy.set("cache", "compressed server-side response cache (64 MiB / 512 entries); repeat calls cost no network and no API quota");
+    proxy.set("pagination", "google_api aggregates nextPageToken pages server-side; store=true keeps even the aggregated list out of the context (handle + preview)");
+    proxy.set("oauth", "tokens stored server-side by label, auto-refreshed; the model never needs to see an access_token");
+    proxy.set("limits", "process-local (cache/handles/tokens die on restart); TLS verification on; libraries: vendored httplib.h + OpenSSL");
+
     out.set("context_mixing", cm);
+    out.set("api_proxy", proxy);
     out.set("entropy", ent);
     out.set("math_alphabet", alpha);
     out.set("structural_ir", ir);
@@ -668,6 +682,802 @@ Value tool_result(const std::string& text, bool is_error = false) {
     r.set("content", content);
     r.set("isError", is_error);
     return r;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// HTTP proxy + Google API layer.
+//
+// Purpose: let the model use the Google API (Drive, Gmail, YouTube, ...) far
+// more heavily without paying the context price for every JSON page.
+//
+//   * Responses are compressed server-side (auto LZ/CM, verified) and cached
+//     keyed by a hash of method+URL+body+headers — repeat calls to Google cost
+//     ZERO quota and zero context until actually needed.
+//   * Large responses are not returned inline: the caller gets a preview and a
+//     handle (fetchable later via token_decompress), so context stays small.
+//   * google_api aggregates pagination SERVER-side: N pages become one item
+//     list, one handle, instead of N context-filling tool results.
+//   * OAuth tokens live server-side. The model never needs to see an
+//     access_token; google_api attaches and auto-refreshes it.
+//
+// LIMITS, stated upfront:
+//   * Everything is process-local: cache, handles and tokens die on restart.
+//   * TLS verification is ON. Non-JSON endpoints belong in http_request.
+//   * The cache key includes header VALUES (hashed, never stored raw), so two
+//     different Google accounts can never collide in one entry.
+// ─────────────────────────────────────────────────────────────────────────────
+
+inline std::string arg_str(const Value* args, const char* key, const std::string& fallback = "") {
+    if (!args) return fallback;
+    const Value* v = args->find(key);
+    return (v && v->type == Value::Type::Str) ? v->str : fallback;
+}
+
+inline bool arg_bool(const Value* args, const char* key, bool fallback) {
+    if (!args) return fallback;
+    const Value* v = args->find(key);
+    return (v && v->type == Value::Type::Bool) ? v->b : fallback;
+}
+
+inline long long arg_num(const Value* args, const char* key, long long fallback) {
+    if (!args) return fallback;
+    const Value* v = args->find(key);
+    return (v && v->type == Value::Type::Num) ? static_cast<long long>(v->num) : fallback;
+}
+
+inline std::string to_upper(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return s;
+}
+
+inline std::string url_encode(const std::string& s) {
+    static constexpr char hex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        const bool unreserved = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                                (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~';
+        if (unreserved) out.push_back(static_cast<char>(c));
+        else { out.push_back('%'); out.push_back(hex[c >> 4]); out.push_back(hex[c & 15]); }
+    }
+    return out;
+}
+
+inline mlc::u64 hash_bytes(const std::string& s) {
+    mlc::u64 h = 1469598103934665603ull;
+    for (unsigned char b : s) { h ^= b; h *= 1099511628211ull; }
+    return h;
+}
+
+inline std::string value_as_string(const Value& v) {
+    switch (v.type) {
+        case Value::Type::Str: return v.str;
+        case Value::Type::Bool: return v.b ? "true" : "false";
+        case Value::Type::Num: return json::dump(v);
+        default: return json::dump(v);
+    }
+}
+
+inline std::string snippet(const std::string& s, std::size_t max_chars = 1000) {
+    if (s.size() <= max_chars) return s;
+    std::string out = s.substr(0, max_chars);
+    while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0) == 0x80) out.pop_back();
+    out += "...[truncated]";
+    return out;
+}
+
+// compress with both backends, verify, keep the smaller (same contract as
+// do_compress, via the magic-sniffing decode_container)
+inline std::vector<u8> compress_auto(const std::string& text, std::string& codec_name) {
+    Codec lz;
+    std::vector<u8> a = lz.compress(text);
+    std::vector<u8> b = cmc::compress(text);
+    const std::vector<u8>& best = b.size() < a.size() ? b : a;
+    codec_name = b.size() < a.size() ? "cm" : "lz";
+    if (decode_container(best) != text)
+        throw std::runtime_error("internal error: response compression roundtrip mismatch");
+    return best;
+}
+
+struct ParsedUrl {
+    bool https = false;
+    std::string host;
+    int port = 0;
+    std::string path = "/";
+};
+
+inline ParsedUrl parse_url(const std::string& url) {
+    ParsedUrl p;
+    std::string rest = url;
+    const std::size_t sp = rest.find("://");
+    if (sp != std::string::npos) {
+        const std::string scheme = to_upper(rest.substr(0, sp));
+        p.https = (scheme == "HTTPS");
+        if (scheme != "HTTPS" && scheme != "HTTP")
+            throw std::runtime_error("unsupported URL scheme: " + rest.substr(0, sp));
+        rest = rest.substr(sp + 3);
+    }
+    const std::size_t frag = rest.find('#');
+    if (frag != std::string::npos) rest = rest.substr(0, frag);
+    const std::size_t slash = rest.find('/');
+    std::string authority = slash == std::string::npos ? rest : rest.substr(0, slash);
+    p.path = slash == std::string::npos ? "/" : rest.substr(slash);
+    if (p.path.empty()) p.path = "/";
+    const std::size_t colon = authority.rfind(':');
+    if (colon != std::string::npos) {
+        p.host = authority.substr(0, colon);
+        p.port = std::atoi(authority.substr(colon + 1).c_str());
+    } else {
+        p.host = authority;
+        p.port = p.https ? 443 : 80;
+    }
+    if (p.host.empty() || p.port <= 0) throw std::runtime_error("invalid URL: " + url);
+    return p;
+}
+
+inline httplib::Headers headers_from_args(const Value* args, const char* key = "headers") {
+    httplib::Headers h;
+    bool has_ua = false;
+    if (args) {
+        if (const Value* hv = args->find(key)) {
+            if (hv->type != Value::Type::Obj)
+                throw std::runtime_error(std::string("'") + key + "' must be an object of strings");
+            for (const auto& kv : hv->obj) {
+                if (kv.second.type != Value::Type::Str)
+                    throw std::runtime_error(std::string("'") + key + "' values must be strings");
+                if (to_upper(kv.first) == "USER-AGENT") has_ua = true;
+                h.emplace(kv.first, kv.second.str);
+            }
+        }
+    }
+    if (!has_ua) h.emplace("User-Agent", "mcp-math-token-codec/1.0");
+    return h;
+}
+
+inline std::string header_value(const httplib::Headers& h, const std::string& name) {
+    for (const auto& kv : h)
+        if (to_upper(kv.first) == to_upper(name)) return kv.second;
+    return "";
+}
+
+// ── response cache ──────────────────────────────────────────────────────────
+struct HttpCacheEntry {
+    std::vector<u8> container;   // compressed response body
+    int status = 0;
+    std::string content_type;
+};
+
+std::unordered_map<std::string, HttpCacheEntry> g_http_cache;
+std::deque<std::string> g_http_cache_order;
+std::size_t g_http_cache_bytes = 0;
+constexpr std::size_t kHttpCacheMaxEntries = 512;
+constexpr std::size_t kHttpCacheMaxBytes = 64u << 20;   // 64 MiB compressed
+
+void http_cache_put(const std::string& key, HttpCacheEntry entry) {
+    const std::size_t sz = entry.container.size();
+    if (sz > kHttpCacheMaxBytes) return;   // too big to cache, still returned/fetched
+    while (!g_http_cache_order.empty() &&
+           (g_http_cache_order.size() >= kHttpCacheMaxEntries ||
+            g_http_cache_bytes + sz > kHttpCacheMaxBytes)) {
+        const std::string victim = g_http_cache_order.front();
+        g_http_cache_order.pop_front();
+        auto it = g_http_cache.find(victim);
+        if (it != g_http_cache.end()) {
+            g_http_cache_bytes -= it->second.container.size();
+            g_http_cache.erase(it);
+        }
+    }
+    // replacing an existing key: free its old bytes first
+    auto old = g_http_cache.find(key);
+    if (old != g_http_cache.end()) g_http_cache_bytes -= old->second.container.size();
+    g_http_cache_bytes += sz;
+    g_http_cache[key] = std::move(entry);
+    g_http_cache_order.push_back(key);
+}
+
+struct HttpResult {
+    int status = 0;
+    std::string body;
+    std::string content_type;
+    bool cached = false;
+};
+
+template <class ClientT>
+inline httplib::Result http_dispatch(ClientT& cli, const std::string& method,
+                                     const std::string& path, const httplib::Headers& headers,
+                                     const std::string& body) {
+    cli.set_follow_location(true);
+    cli.set_connection_timeout(10);
+    cli.set_read_timeout(30);
+    if (method == "GET")    return cli.Get(path, headers);
+    if (method == "HEAD")   return cli.Head(path, headers);
+    if (method == "DELETE") return cli.Delete(path, headers);
+    std::string ct = header_value(headers, "Content-Type");
+    if (ct.empty()) ct = "application/json";
+    if (method == "POST")  return cli.Post(path, headers, body, ct);
+    if (method == "PUT")   return cli.Put(path, headers, body, ct);
+    if (method == "PATCH") return cli.Patch(path, headers, body, ct);
+    throw std::runtime_error("unsupported HTTP method: " + method);
+}
+
+inline HttpResult fetch_http(const std::string& method_in, const std::string& url,
+                             const httplib::Headers& headers, const std::string& body,
+                             bool use_cache) {
+    const std::string method = to_upper(method_in);
+
+    std::string key_source = method + "\n" + url + "\n" + body + "\n";
+    for (const auto& kv : headers) key_source += kv.first + ": " + kv.second + "\n";
+    char kbuf[32];
+    std::snprintf(kbuf, sizeof kbuf, "%016llx",
+                  static_cast<unsigned long long>(hash_bytes(key_source)));
+    const std::string key = kbuf;
+
+    if (use_cache) {
+        auto it = g_http_cache.find(key);
+        if (it != g_http_cache.end()) {
+            HttpResult r;
+            r.status = it->second.status;
+            r.content_type = it->second.content_type;
+            r.body = decode_container(it->second.container);
+            r.cached = true;
+            return r;
+        }
+    }
+
+    const ParsedUrl p = parse_url(url);
+    httplib::Result res;
+    if (p.https) {
+        httplib::SSLClient cli(p.host, p.port);
+        cli.enable_server_certificate_verification(true);
+        res = http_dispatch(cli, method, p.path, headers, body);
+    } else {
+        httplib::Client cli(p.host, p.port);
+        res = http_dispatch(cli, method, p.path, headers, body);
+    }
+    if (!res)
+        throw std::runtime_error("HTTP request to " + p.host + " failed: " +
+                                 httplib::to_string(res.error()));
+    HttpResult r;
+    r.status = res->status;
+    r.body = res->body;
+    r.content_type = res->get_header_value("Content-Type");
+
+    if (use_cache && r.status >= 200 && r.status < 300) {
+        std::string codec_name;
+        HttpCacheEntry e;
+        e.container = compress_auto(r.body, codec_name);
+        e.status = r.status;
+        e.content_type = r.content_type;
+        http_cache_put(key, std::move(e));
+    }
+    return r;
+}
+
+// form-encoded POST without caching (OAuth endpoints)
+inline HttpResult fetch_form(const std::string& url, const httplib::Params& params) {
+    const ParsedUrl p = parse_url(url);
+    httplib::Result res;
+    auto run = [&](auto& cli) {
+        cli.set_follow_location(true);
+        cli.set_connection_timeout(10);
+        cli.set_read_timeout(30);
+        return cli.Post(p.path, params);
+    };
+    if (p.https) {
+        httplib::SSLClient cli(p.host, p.port);
+        cli.enable_server_certificate_verification(true);
+        res = run(cli);
+    } else {
+        httplib::Client cli(p.host, p.port);
+        res = run(cli);
+    }
+    if (!res)
+        throw std::runtime_error("POST to " + p.host + " failed: " + httplib::to_string(res.error()));
+    HttpResult r;
+    r.status = res->status;
+    r.body = res->body;
+    r.content_type = res->get_header_value("Content-Type");
+    return r;
+}
+
+// ── Google OAuth token store (process-local, by label) ──────────────────────
+struct GoogleToken {
+    std::string access_token;
+    std::string refresh_token;
+    std::string client_id;
+    std::string client_secret;   // in-memory only; enables silent refresh
+    std::string scope;
+    long long expires_at_ms = 0; // unix epoch ms, 0 = unknown
+};
+
+std::unordered_map<std::string, GoogleToken> g_google_tokens;
+
+inline long long now_ms() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+inline bool token_usable(const GoogleToken& t) { return !t.access_token.empty(); }
+inline bool token_expired(const GoogleToken& t) {
+    return t.expires_at_ms > 0 && now_ms() >= t.expires_at_ms - 60000;  // 60 s margin
+}
+
+inline void apply_token_json(const Value& tok, GoogleToken& t) {
+    const Value* at = tok.find("access_token");
+    if (!at || at->type != Value::Type::Str || at->str.empty())
+        throw std::runtime_error("token endpoint response has no access_token: " + snippet(json::dump(tok)));
+    t.access_token = at->str;
+    if (const Value* rt = tok.find("refresh_token"))
+        if (rt->type == Value::Type::Str && !rt->str.empty()) t.refresh_token = rt->str;
+    if (const Value* sc = tok.find("scope"))
+        if (sc->type == Value::Type::Str && !sc->str.empty()) t.scope = sc->str;
+    long long exp = 3600;
+    if (const Value* ei = tok.find("expires_in"))
+        if (ei->type == Value::Type::Num) exp = static_cast<long long>(ei->num);
+    t.expires_at_ms = now_ms() + exp * 1000;
+}
+
+inline Value parse_json_or_throw(const std::string& body, const char* what) {
+    Value v;
+    std::string err;
+    if (!json::parse(body, v, &err))
+        throw std::runtime_error(std::string(what) + " returned non-JSON (" + err + "): " + snippet(body));
+    return v;
+}
+
+inline bool refresh_google_token(const std::string& label, const std::string& secret_override) {
+    auto it = g_google_tokens.find(label);
+    if (it == g_google_tokens.end()) return false;
+    GoogleToken& t = it->second;
+    const std::string secret = !secret_override.empty() ? secret_override : t.client_secret;
+    if (t.refresh_token.empty() || t.client_id.empty() || secret.empty()) return false;
+    httplib::Params params = {
+        {"client_id", t.client_id},
+        {"client_secret", secret},
+        {"refresh_token", t.refresh_token},
+        {"grant_type", "refresh_token"},
+    };
+    const HttpResult r = fetch_form("https://oauth2.googleapis.com/token", params);
+    if (r.status != 200)
+        throw std::runtime_error("Google token refresh failed (" + std::to_string(r.status) +
+                                 "): " + snippet(r.body));
+    apply_token_json(parse_json_or_throw(r.body, "token endpoint"), t);
+    if (!secret_override.empty()) t.client_secret = secret_override;
+    return true;
+}
+
+// Resolve the bearer token for a google_api call: explicit arg wins, else the
+// stored token under `label`, auto-refreshed when expired.
+inline std::string ensure_access_token(const Value* args) {
+    const std::string direct = arg_str(args, "access_token");
+    if (!direct.empty()) return direct;
+    std::string label = arg_str(args, "label", "default");
+    if (label.empty()) label = "default";
+    auto it = g_google_tokens.find(label);
+    if (it == g_google_tokens.end() || !token_usable(it->second))
+        throw std::runtime_error("no stored Google token under label '" + label +
+                                 "'. Run google_oauth (set_token, or authorize_url + exchange_code), "
+                                 "or pass access_token directly.");
+    if (token_expired(it->second)) {
+        const std::string secret = arg_str(args, "client_secret");
+        if (!refresh_google_token(label, secret))
+            throw std::runtime_error("stored Google token '" + label +
+                                     "' is expired and cannot be refreshed (needs refresh_token + "
+                                     "client_id + client_secret). Run google_oauth with action=refresh.");
+    }
+    return it->second.access_token;
+}
+
+Value tool_http_request(const Value* args) {
+    if (!args) throw std::runtime_error("missing arguments");
+    const std::string method = to_upper(arg_str(args, "method", "GET"));
+    const std::string url = arg_str(args, "url");
+    if (url.empty()) throw std::runtime_error("'url' is required");
+    std::string body;
+    if (const Value* bv = args->find("body")) {
+        if (bv->type == Value::Type::Str) body = bv->str;
+        else if (bv->type == Value::Type::Obj || bv->type == Value::Type::Arr) body = json::dump(*bv);
+        else throw std::runtime_error("'body' must be a string or JSON value");
+    }
+    const bool use_cache = arg_bool(args, "cache", true);
+    const bool want_store = arg_bool(args, "store", false);
+    const bool return_body_explicit = args->find("return_body") != nullptr;
+    const bool want_body = arg_bool(args, "return_body", true);
+
+    const HttpResult r = fetch_http(method, url, headers_from_args(args), body, use_cache);
+    if (r.status >= 400)
+        throw std::runtime_error("HTTP " + std::to_string(r.status) + " from " + url + ": " + snippet(r.body));
+
+    std::string codec_name;
+    const std::vector<u8> container = compress_auto(r.body, codec_name);
+
+    // Token-sparing default: small bodies inline, large bodies become a
+    // preview + handle. fetch the rest later with token_decompress.
+    const bool inline_body = return_body_explicit ? want_body : (r.body.size() <= 4000);
+
+    Value out = Value::object();
+    out.set("ok", true);
+    out.set("status", r.status);
+    out.set("content_type", r.content_type);
+    out.set("cached", r.cached);
+    out.set("raw_bytes", static_cast<int>(r.body.size()));
+    out.set("packed_bytes", static_cast<int>(container.size()));
+    out.set("codec", codec_name);
+    out.set("ratio", r.body.empty() ? 1.0
+                                    : static_cast<double>(container.size()) /
+                                          static_cast<double>(r.body.size()));
+    if (inline_body && !want_store) {
+        out.set("stored", false);
+        out.set("body", r.body);
+    } else {
+        out.set("preview", snippet(r.body, 2000));
+        out.set("truncated", r.body.size() > 2000);
+        try {
+            const std::string handle = g_handles.put(container);
+            out.set("stored", true);
+            out.set("handle", handle);
+            out.set("hint", "full body via token_decompress with this handle");
+        } catch (const std::exception& e) {
+            out.set("stored", false);
+            out.set("store_error", e.what());
+            out.set("body", r.body);
+        }
+    }
+    return out;
+}
+
+Value tool_google_oauth(const Value* args) {
+    if (!args) throw std::runtime_error("missing arguments");
+    const std::string action = arg_str(args, "action");
+    if (action.empty())
+        throw std::runtime_error("'action' is required: authorize_url, exchange_code, set_token, refresh, get_token, revoke, delete");
+    std::string label = arg_str(args, "label", "default");
+    if (label.empty()) label = "default";
+
+    const std::string client_id = arg_str(args, "client_id");
+    const std::string client_secret = arg_str(args, "client_secret");
+    const std::string redirect_uri = arg_str(args, "redirect_uri");
+    const std::string scope = arg_str(args, "scope",
+        "https://www.googleapis.com/auth/drive.metadata.readonly "
+        "https://www.googleapis.com/auth/gmail.readonly "
+        "https://www.googleapis.com/auth/youtube.readonly");
+
+    if (action == "authorize_url") {
+        if (client_id.empty()) throw std::runtime_error("'client_id' is required for authorize_url");
+        if (redirect_uri.empty())
+            throw std::runtime_error("'redirect_uri' is required and must match exchange_code exactly "
+                                     "(e.g. http://127.0.0.1:8080/callback)");
+        std::string url = "https://accounts.google.com/o/oauth2/v2/auth?response_type=code"
+                          "&access_type=offline&prompt=" + url_encode(arg_str(args, "prompt", "consent"));
+        url += "&client_id=" + url_encode(client_id);
+        url += "&redirect_uri=" + url_encode(redirect_uri);
+        url += "&scope=" + url_encode(scope);
+        const std::string state = arg_str(args, "state");
+        if (!state.empty()) url += "&state=" + url_encode(state);
+        const std::string hint = arg_str(args, "login_hint");
+        if (!hint.empty()) url += "&login_hint=" + url_encode(hint);
+        Value out = Value::object();
+        out.set("ok", true);
+        out.set("authorize_url", url);
+        out.set("label", label);
+        out.set("next", "open the URL, approve, then call google_oauth with action=exchange_code and the returned code");
+        return out;
+    }
+
+    if (action == "exchange_code") {
+        const std::string code = arg_str(args, "code");
+        if (code.empty()) throw std::runtime_error("'code' is required for exchange_code");
+        if (client_id.empty() || client_secret.empty())
+            throw std::runtime_error("'client_id' and 'client_secret' are required for exchange_code");
+        if (redirect_uri.empty()) throw std::runtime_error("'redirect_uri' is required (must match authorize_url)");
+        httplib::Params params = {
+            {"code", code},
+            {"client_id", client_id},
+            {"client_secret", client_secret},
+            {"redirect_uri", redirect_uri},
+            {"grant_type", "authorization_code"},
+        };
+        const HttpResult r = fetch_form("https://oauth2.googleapis.com/token", params);
+        if (r.status != 200)
+            throw std::runtime_error("Google code exchange failed (" + std::to_string(r.status) +
+                                     "): " + snippet(r.body));
+        GoogleToken t;
+        t.client_id = client_id;
+        t.client_secret = client_secret;
+        t.scope = scope;
+        apply_token_json(parse_json_or_throw(r.body, "token endpoint"), t);
+        g_google_tokens[label] = t;
+        Value out = Value::object();
+        out.set("ok", true);
+        out.set("label", label);
+        out.set("stored", true);
+        out.set("expires_at_ms", static_cast<double>(t.expires_at_ms));
+        out.set("has_refresh_token", !t.refresh_token.empty());
+        out.set("scope", t.scope);
+        out.set("note", "access_token stored server-side only; use google_api, it attaches the token itself");
+        return out;
+    }
+
+    if (action == "set_token") {
+        const std::string at = arg_str(args, "access_token");
+        if (at.empty())
+            throw std::runtime_error("'access_token' is required for set_token (e.g. from the OAuth2 playground)");
+        GoogleToken t;
+        t.access_token = at;
+        t.refresh_token = arg_str(args, "refresh_token");
+        t.client_id = client_id;
+        t.client_secret = client_secret;
+        t.scope = scope;
+        const long long exp = arg_num(args, "expires_in", 3600);
+        t.expires_at_ms = exp > 0 ? now_ms() + exp * 1000 : 0;
+        g_google_tokens[label] = t;
+        Value out = Value::object();
+        out.set("ok", true);
+        out.set("label", label);
+        out.set("stored", true);
+        out.set("expires_at_ms", static_cast<double>(t.expires_at_ms));
+        return out;
+    }
+
+    if (action == "refresh") {
+        auto it = g_google_tokens.find(label);
+        if (it == g_google_tokens.end())
+            throw std::runtime_error("no stored token under label '" + label + "'");
+        if (!client_id.empty()) it->second.client_id = client_id;
+        const bool ok = refresh_google_token(label, client_secret);
+        if (!ok)
+            throw std::runtime_error("cannot refresh token '" + label +
+                                     "': needs refresh_token + client_id + client_secret stored or passed");
+        Value out = Value::object();
+        out.set("ok", true);
+        out.set("label", label);
+        out.set("refreshed", true);
+        out.set("expires_at_ms", static_cast<double>(it->second.expires_at_ms));
+        return out;
+    }
+
+    if (action == "get_token") {
+        auto it = g_google_tokens.find(label);
+        if (it == g_google_tokens.end() || !token_usable(it->second))
+            throw std::runtime_error("no stored token under label '" + label + "'");
+        const GoogleToken& t = it->second;
+        Value out = Value::object();
+        out.set("ok", true);
+        out.set("label", label);
+        if (arg_bool(args, "reveal", false)) {
+            out.set("access_token", t.access_token);
+        } else {
+            const std::string& a = t.access_token;
+            out.set("access_token_masked", a.size() > 12 ? a.substr(0, 6) + "..." + a.substr(a.size() - 4) : "***");
+            out.set("hint", "pass reveal=true to see the full token (costs context; google_api never needs it)");
+        }
+        out.set("has_refresh_token", !t.refresh_token.empty());
+        out.set("expires_at_ms", static_cast<double>(t.expires_at_ms));
+        out.set("expired", token_expired(t));
+        out.set("scope", t.scope);
+        out.set("client_id", t.client_id);
+        return out;
+    }
+
+    if (action == "revoke") {
+        auto it = g_google_tokens.find(label);
+        if (it != g_google_tokens.end() && token_usable(it->second)) {
+            try {
+                (void)fetch_form("https://oauth2.googleapis.com/revoke",
+                                 httplib::Params{{"token", it->second.access_token}});
+            } catch (...) {
+                // local deletion proceeds regardless; the token may already be dead
+            }
+        }
+        g_google_tokens.erase(label);
+        Value out = Value::object();
+        out.set("ok", true);
+        out.set("label", label);
+        out.set("revoked_and_deleted", true);
+        return out;
+    }
+
+    if (action == "delete") {
+        const bool had = g_google_tokens.erase(label) > 0;
+        Value out = Value::object();
+        out.set("ok", true);
+        out.set("label", label);
+        out.set("deleted", had);
+        return out;
+    }
+
+    throw std::runtime_error("unknown google_oauth action: " + action +
+        " (expected authorize_url, exchange_code, set_token, refresh, get_token, revoke, delete)");
+}
+
+Value tool_google_api(const Value* args) {
+    if (!args) throw std::runtime_error("missing arguments");
+    std::string endpoint = arg_str(args, "endpoint");
+    if (endpoint.empty()) throw std::runtime_error("'endpoint' is required (e.g. /drive/v3/files)");
+    const std::string method = to_upper(arg_str(args, "method", "GET"));
+
+    std::string url;
+    if (endpoint.rfind("http://", 0) == 0 || endpoint.rfind("https://", 0) == 0) {
+        url = endpoint;
+    } else {
+        std::string base = arg_str(args, "base_url", "https://www.googleapis.com");
+        while (!base.empty() && base.back() == '/') base.pop_back();
+        if (endpoint[0] != '/') endpoint = "/" + endpoint;
+        url = base + endpoint;
+    }
+
+    std::string body;
+    if (const Value* bv = args->find("body")) {
+        if (bv->type == Value::Type::Str) body = bv->str;
+        else if (bv->type == Value::Type::Obj || bv->type == Value::Type::Arr) body = json::dump(*bv);
+        else throw std::runtime_error("'body' must be a string or JSON value");
+    }
+
+    // query params as ordered pairs (pageToken is managed by the pager below)
+    std::vector<std::pair<std::string, std::string>> query;
+    if (const Value* qv = args->find("query")) {
+        if (qv->type != Value::Type::Obj) throw std::runtime_error("'query' must be an object");
+        for (const auto& kv : qv->obj) query.emplace_back(kv.first, value_as_string(kv.second));
+    }
+
+    const std::string token = ensure_access_token(args);
+
+    httplib::Headers headers;
+    {
+        const httplib::Headers extra = headers_from_args(args);
+        for (const auto& kv : extra)
+            if (to_upper(kv.first) != "AUTHORIZATION" && to_upper(kv.first) != "USER-AGENT")
+                headers.emplace(kv.first, kv.second);
+        headers.emplace("Authorization", "Bearer " + token);
+        if (header_value(headers, "Accept").empty())
+            headers.emplace("Accept", "application/json");
+        headers.emplace("User-Agent", "mcp-math-token-codec/1.0");
+    }
+
+    const bool auto_paginate = arg_bool(args, "auto_paginate", false);
+    long long max_pages = arg_num(args, "max_pages", 10);
+    if (max_pages < 1) max_pages = 1;
+    if (max_pages > 50) max_pages = 50;
+    if (!auto_paginate) max_pages = 1;
+    const long long max_items = arg_num(args, "max_items", -1);
+    const bool use_cache = arg_bool(args, "cache", true);
+
+    Value all = Value::array();
+    std::string page_token = arg_str(args, "page_token");
+    std::string next_token;
+    long long pages = 0;
+    long long cached_pages = 0;
+    bool truncated = false;
+
+    static constexpr const char* kListKeys[] = {"items", "files", "messages", "values",
+                                                "results", "data", "records"};
+
+    while (pages < max_pages) {
+        std::vector<std::pair<std::string, std::string>> q = query;
+        q.erase(std::remove_if(q.begin(), q.end(),
+                               [](const std::pair<std::string, std::string>& kv) {
+                                   return kv.first == "pageToken" || kv.first == "page_token";
+                               }),
+                q.end());
+        if (!page_token.empty()) q.emplace_back("pageToken", page_token);
+
+        std::string page_url = url;
+        if (!q.empty()) {
+            page_url += (page_url.find('?') == std::string::npos ? "?" : "&");
+            bool first = true;
+            for (const auto& kv : q) {
+                if (!first) page_url += "&";
+                page_url += url_encode(kv.first) + "=" + url_encode(kv.second);
+                first = false;
+            }
+        }
+
+        const HttpResult r = fetch_http(method, page_url, headers, body, use_cache);
+        if (r.cached) ++cached_pages;
+        if (r.status >= 400)
+            throw std::runtime_error("Google API error " + std::to_string(r.status) + " on " +
+                                     method + " " + page_url + ": " + snippet(r.body));
+        ++pages;
+
+        Value resp = parse_json_or_throw(r.body, "Google API");
+        const Value* list = nullptr;
+        if (resp.type == Value::Type::Arr) {
+            list = &resp;
+        } else if (resp.type == Value::Type::Obj) {
+            for (const char* k : kListKeys) {
+                if (const Value* lv = resp.find(k))
+                    if (lv->type == Value::Type::Arr) { list = lv; break; }
+            }
+        }
+        if (list) {
+            for (const Value& item : list->arr) {
+                if (max_items >= 0 && static_cast<long long>(all.arr.size()) >= max_items) {
+                    truncated = true;
+                    break;
+                }
+                all.arr.push_back(item);
+            }
+        } else {
+            if (max_items < 0 || all.arr.empty()) all.arr.push_back(resp);
+            else truncated = true;
+        }
+
+        next_token.clear();
+        if (resp.type == Value::Type::Obj) {
+            for (const char* k : {"nextPageToken", "next_page_token"}) {
+                if (const Value* nv = resp.find(k))
+                    if (nv->type == Value::Type::Str) { next_token = nv->str; break; }
+            }
+        }
+        if (truncated || next_token.empty()) break;
+        page_token = next_token;
+    }
+
+    Value out = Value::object();
+    out.set("ok", true);
+    out.set("pages_fetched", static_cast<double>(pages));
+    out.set("cached_pages", static_cast<double>(cached_pages));
+    out.set("item_count", static_cast<int>(all.arr.size()));
+    out.set("next_page_token", next_token);
+    out.set("has_more", !next_token.empty() && !truncated && pages >= max_pages);
+    out.set("truncated_by_max_items", truncated);
+
+    if (arg_bool(args, "store", false)) {
+        const std::string full = json::dump(all);
+        std::string codec_name;
+        const std::vector<u8> container = compress_auto(full, codec_name);
+        out.set("stored", true);
+        out.set("packed_bytes", static_cast<int>(container.size()));
+        out.set("raw_bytes", static_cast<int>(full.size()));
+        out.set("codec", codec_name);
+        try {
+            out.set("handle", g_handles.put(container));
+            out.set("hint", "full aggregated result via token_decompress with this handle");
+        } catch (const std::exception& e) {
+            out.set("store_error", e.what());
+        }
+        long long preview = arg_num(args, "preview_count", 3);
+        if (preview < 0) preview = 0;
+        if (preview > 25) preview = 25;
+        Value prev = Value::array();
+        for (long long i = 0; i < preview && i < static_cast<long long>(all.arr.size()); ++i)
+            prev.arr.push_back(all.arr[static_cast<std::size_t>(i)]);
+        out.set("preview_items", prev);
+    } else {
+        out.set("stored", false);
+        out.set("items", all);
+    }
+    return out;
+}
+
+Value tool_cache_stats() {
+    Value out = Value::object();
+    out.set("http_cache_entries", static_cast<int>(g_http_cache.size()));
+    out.set("http_cache_bytes", static_cast<int>(g_http_cache_bytes));
+    out.set("handle_store_entries", static_cast<int>(g_handles.entries()));
+    out.set("handle_store_bytes", static_cast<int>(g_handles.bytes()));
+    Value labels = Value::array();
+    for (const auto& kv : g_google_tokens) labels.push(kv.first);
+    out.set("google_token_labels", labels);
+    out.set("google_tokens_stored", static_cast<int>(g_google_tokens.size()));
+    return out;
+}
+
+Value tool_cache_clear(const Value* args) {
+    const std::string what = arg_str(args, "what", "all");
+    if (what == "http" || what == "all") {
+        g_http_cache.clear();
+        g_http_cache_order.clear();
+        g_http_cache_bytes = 0;
+    }
+    if (what == "handles" || what == "all") g_handles = HandleStore();
+    if (what == "tokens" || what == "all") g_google_tokens.clear();
+    if (what != "http" && what != "handles" && what != "tokens" && what != "all")
+        throw std::runtime_error("'what' must be http, handles, tokens or all");
+    Value out = Value::object();
+    out.set("ok", true);
+    out.set("cleared", what);
+    return out;
 }
 
 Value tools_listing() {
@@ -895,6 +1705,112 @@ Value tools_listing() {
         tools.push(t);
     }
 
+    {
+        Value schema = Value::object();
+        schema.set("type", "object");
+        Value props = Value::object();
+        props.set("method", Value::object().set("type", "string").set("enum", [] { Value a = Value::array(); a.push("GET"); a.push("POST"); a.push("PUT"); a.push("PATCH"); a.push("DELETE"); a.push("HEAD"); return a; }()).set("description", "HTTP method (default GET)."));
+        props.set("url", Value::object().set("type", "string").set("description", "Full URL including scheme, e.g. https://www.googleapis.com/drive/v3/files?fields=files(id,name)"));
+        props.set("body", Value::object().set("description", "Request body: string, or a JSON object/array (serialised automatically)."));
+        props.set("headers", Value::object().set("type", "object").set("description", "Extra headers as string->string. Authorization is part of the cache key (hashed), so accounts never collide."));
+        props.set("cache", Value::object().set("type", "boolean").set("description", "Cache successful responses server-side, compressed (default true). A repeat call costs no network and no quota."));
+        props.set("store", Value::object().set("type", "boolean").set("description", "Store the response server-side and return a handle instead of the body."));
+        props.set("return_body", Value::object().set("type", "boolean").set("description", "Force the full body inline. Default behaviour: bodies over 4000 bytes become preview+handle instead, to save context tokens."));
+        schema.set("properties", props);
+        Value req = Value::array();
+        req.push("url");
+        schema.set("required", req);
+        Value t = Value::object();
+        t.set("name", "http_request");
+        t.set("description", "Generic HTTP client with a compressed server-side response cache. Responses are built and verified with both codecs, the smaller kept. Repeat calls are served from cache. Large bodies return preview+handle (fetch via token_decompress) so they cost ~0 context tokens.");
+        t.set("inputSchema", schema);
+        tools.push(t);
+    }
+
+    {
+        Value schema = Value::object();
+        schema.set("type", "object");
+        Value props = Value::object();
+        props.set("action", Value::object().set("type", "string").set("enum", [] { Value a = Value::array(); a.push("authorize_url"); a.push("exchange_code"); a.push("set_token"); a.push("refresh"); a.push("get_token"); a.push("revoke"); a.push("delete"); return a; }()).set("description", "authorize_url: build the consent URL. exchange_code: swap ?code= for tokens. set_token: store an access_token obtained elsewhere (e.g. OAuth2 playground). refresh/get_token/revoke/delete manage the stored token."));
+        props.set("label", Value::object().set("type", "string").set("description", "Token slot name (default 'default'). Use different labels for different Google accounts."));
+        props.set("client_id", Value::object().set("type", "string"));
+        props.set("client_secret", Value::object().set("type", "string").set("description", "Kept in server memory only, enables silent refresh. Never returned by any tool."));
+        props.set("redirect_uri", Value::object().set("type", "string").set("description", "Must match exactly between authorize_url and exchange_code, e.g. http://127.0.0.1:8080/callback"));
+        props.set("scope", Value::object().set("type", "string").set("description", "Space-separated scopes. Default: Drive metadata + Gmail + YouTube read-only."));
+        props.set("code", Value::object().set("type", "string").set("description", "Authorization code from the redirect (exchange_code)."));
+        props.set("access_token", Value::object().set("type", "string").set("description", "For set_token: store this access token under label."));
+        props.set("refresh_token", Value::object().set("type", "string"));
+        props.set("expires_in", Value::object().set("type", "number").set("description", "Token lifetime seconds for set_token (default 3600)."));
+        props.set("reveal", Value::object().set("type", "boolean").set("description", "get_token only: return the full access token instead of a masked one."));
+        props.set("state", Value::object().set("type", "string"));
+        props.set("login_hint", Value::object().set("type", "string"));
+        props.set("prompt", Value::object().set("type", "string").set("description", "authorize_url prompt param (default consent; consent forces a refresh_token)."));
+        schema.set("properties", props);
+        Value req = Value::array();
+        req.push("action");
+        schema.set("required", req);
+        Value t = Value::object();
+        t.set("name", "google_oauth");
+        t.set("description", "Manage Google OAuth2 tokens server-side (process-local, by label). Tokens are never needed in the model context: google_api attaches and auto-refreshes them. client_secret is held in memory only and never echoed.");
+        t.set("inputSchema", schema);
+        tools.push(t);
+    }
+
+    {
+        Value schema = Value::object();
+        schema.set("type", "object");
+        Value props = Value::object();
+        props.set("endpoint", Value::object().set("type", "string").set("description", "API path, e.g. /drive/v3/files, /youtube/v3/search, /gmail/v1/users/me/messages — or a full URL. Combined with base_url."));
+        props.set("base_url", Value::object().set("type", "string").set("description", "Default https://www.googleapis.com. Override for e.g. https://youtube.googleapis.com or https://gmail.googleapis.com."));
+        props.set("method", Value::object().set("type", "string").set("enum", [] { Value a = Value::array(); a.push("GET"); a.push("POST"); a.push("PUT"); a.push("PATCH"); a.push("DELETE"); return a; }()).set("description", "Default GET."));
+        props.set("query", Value::object().set("type", "object").set("description", "Query params as string/number/bool values, e.g. {\"q\": \"mimeType='application/pdf'\", \"pageSize\": 100, \"fields\": \"files(id,name)\"}. Use fields= to ask Google for only what you need — the cheapest token saving of all."));
+        props.set("body", Value::object().set("description", "Request body: string or JSON object/array."));
+        props.set("headers", Value::object().set("type", "object").set("description", "Extra headers (Authorization is always set from the token store and cannot be overridden here)."));
+        props.set("access_token", Value::object().set("type", "string").set("description", "Direct bearer token. Normally unnecessary: omit and the stored token (label) is used and auto-refreshed."));
+        props.set("label", Value::object().set("type", "string").set("description", "Stored-token label (default 'default')."));
+        props.set("client_secret", Value::object().set("type", "string").set("description", "Only needed to refresh an expired stored token when no secret is stored yet."));
+        props.set("auto_paginate", Value::object().set("type", "boolean").set("description", "Follow nextPageToken server-side and aggregate all pages into one result. Default false = first page only."));
+        props.set("max_pages", Value::object().set("type", "number").set("description", "Pager cap when auto_paginate (default 10, max 50)."));
+        props.set("max_items", Value::object().set("type", "number").set("description", "Stop aggregating after this many items."));
+        props.set("page_token", Value::object().set("type", "string").set("description", "Start pagination from this pageToken (e.g. a previous result's next_page_token)."));
+        props.set("cache", Value::object().set("type", "boolean").set("description", "Serve/cache pages server-side compressed (default true): re-asking costs no Google quota."));
+        props.set("store", Value::object().set("type", "boolean").set("description", "Store the aggregated result server-side; return handle + preview_count items instead of everything (fetch later via token_decompress)."));
+        props.set("preview_count", Value::object().set("type", "number").set("description", "Items included inline when store=true (default 3, max 25)."));
+        schema.set("properties", props);
+        Value req = Value::array();
+        req.push("endpoint");
+        schema.set("required", req);
+        Value t = Value::object();
+        t.set("name", "google_api");
+        t.set("description", "Call any Google API with the server-side OAuth token attached automatically. Pagination is aggregated server-side into ONE item list; with store=true even that list stays out of the context (handle + preview only). Responses are cached compressed, so repeated calls cost no quota. Extracts items/files/messages/values/results/data arrays; non-JSON endpoints use http_request.");
+        t.set("inputSchema", schema);
+        tools.push(t);
+    }
+
+    {
+        Value schema = Value::object();
+        schema.set("type", "object");
+        schema.set("properties", Value::object());
+        Value t = Value::object();
+        t.set("name", "cache_stats");
+        t.set("description", "Report sizes of the HTTP response cache, the handle store, and which Google token labels are stored (labels only, never tokens).");
+        t.set("inputSchema", schema);
+        tools.push(t);
+    }
+
+    {
+        Value schema = Value::object();
+        schema.set("type", "object");
+        Value props = Value::object();
+        props.set("what", Value::object().set("type", "string").set("enum", [] { Value a = Value::array(); a.push("http"); a.push("handles"); a.push("tokens"); a.push("all"); return a; }()).set("description", "Which store to clear (default all). 'tokens' deletes stored Google tokens locally WITHOUT revoking them at Google."));
+        schema.set("properties", props);
+        Value t = Value::object();
+        t.set("name", "cache_clear");
+        t.set("description", "Clear the HTTP response cache, the handle store, and/or stored Google tokens. Handles cleared here can no longer be decompressed.");
+        t.set("inputSchema", schema);
+        tools.push(t);
+    }
+
     Value result = Value::object();
     result.set("tools", tools);
     return result;
@@ -1053,6 +1969,12 @@ Value call_tool(const std::string& name, const Value* args, bool& is_error) {
             const std::string mode = mv ? mv->str_or("b64url") : "b64url";
             return do_stream_decompress(pv->str, mode);
         }
+
+        if (name == "http_request") return tool_http_request(args);
+        if (name == "google_oauth") return tool_google_oauth(args);
+        if (name == "google_api") return tool_google_api(args);
+        if (name == "cache_stats") return tool_cache_stats();
+        if (name == "cache_clear") return tool_cache_clear(args);
 
         throw std::runtime_error("unknown tool: " + name);
     } catch (const std::exception& e) {
